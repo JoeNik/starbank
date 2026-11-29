@@ -166,4 +166,46 @@ void main() {
     expect(find.text('看看战报'), findsNothing);
     await drainFx(tester);
   });
+
+  testWidgets('竖屏常见手机尺寸下棋盘必须 100% 占满可用宽度且无挤压', (tester) async {
+    for (final s in [
+      const Size(360, 640),
+      const Size(375, 812),
+      const Size(393, 760),
+      const Size(412, 740),
+      const Size(412, 915),
+    ]) {
+      tester.view.physicalSize = s;
+      tester.view.devicePixelRatio = 1.0;
+      await tester.pumpWidget(
+        ScreenUtilInit(
+          designSize: const Size(375, 812),
+          minTextAdapt: true,
+          builder: (context, child) => const GetMaterialApp(
+            home: WeiqiPlayPage(opponent: WqOpponent.ai),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+      final playFinder = find.byType(WeiqiPlayPage);
+      final pageColFinder = find.descendant(
+        of: playFinder,
+        matching: find.byType(Column),
+      );
+      final pageCol = pageColFinder.first;
+      final pageColRect = tester.getRect(pageCol);
+      final colWidget = tester.widget<Column>(pageCol);
+      final rect = tester.getRect(find.byKey(const ValueKey('wq-board-square')));
+      final lastChildFinder = find.descendant(
+        of: pageCol,
+        matching: find.byWidget(colWidget.children.last),
+      );
+      final lastChildRect = tester.getRect(lastChildFinder.first);
+      expect(rect.width, closeTo(s.width, 1.0),
+          reason: '竖屏 $s 下棋盘必须 100% 占满屏幕宽度，绝不能两侧留白');
+      expect(lastChildRect.bottom, closeTo(pageColRect.bottom, 1.0),
+          reason: '底部操作栏必须贴合页面底边，绝不能留下空洞');
+    }
+    tester.view.reset();
+  });
 }

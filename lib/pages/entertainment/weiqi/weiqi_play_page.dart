@@ -527,6 +527,13 @@ class _WeiqiPlayPageState extends State<WeiqiPlayPage> {
   int _blackSeconds = 0;
   int _whiteSeconds = 0;
 
+  /// 缓存的实时战况与局势估算（仅落子/悔棋/重开时更新，不拖慢 build 渲染）
+  Set<int> _whiteAtariLibs = {};
+  double _blackShare = 0.5;
+  int _liveBlackArea = 0;
+  int _liveWhiteArea = 0;
+  String _situationLabel = '均势开局';
+
   bool get _isAi => widget.opponent == WqOpponent.ai;
   bool get _isTerritory => _ruleMode == WqRuleMode.territory;
 
@@ -595,6 +602,12 @@ class _WeiqiPlayPageState extends State<WeiqiPlayPage> {
     _blackSeconds = limitMin > 0 ? limitMin * 60 : 0;
     _whiteSeconds = limitMin > 0 ? limitMin * 60 : 0;
     if (limitMin > 0) _startClock();
+
+    _whiteAtariLibs = {};
+    _blackShare = 0.5;
+    _liveBlackArea = 0;
+    _liveWhiteArea = 0;
+    _situationLabel = _isTerritory ? '布局阶段 · 占角拆边' : '先提 $_winCaptures 颗胜';
 
     final hcText = _game.handicap >= 2 ? '（黑让 ${_game.handicap} 子，白棋先下）' : '（你执黑先下）';
     _say(
@@ -999,12 +1012,24 @@ class _WeiqiPlayPageState extends State<WeiqiPlayPage> {
   // ================= AI（棋棋） =================
 
   int? _openingMove(double skill) {
-    // 低级 AI 不享受定式星位开局保护，直接进入按棋力模型决策；中级及以上前 3 手优先正统空角
+    // 吃子棋模式与中低级 AI 均不走死板空角模板，开局即专注近身战与实时算路
+    if (_ruleMode == WqRuleMode.capture) return null;
     if (skill < 0.72 || _game.stoneCount() > 3) return null;
+    // 若对手在前两手已把棋下到已有棋子近旁/角部紧逼，放弃定式模板直接迎战
+    if (_game.last >= 0) {
+      final lx = _game.xOf(_game.last), ly = _game.yOf(_game.last);
+      for (var i = 0; i < _game.s.length; i++) {
+        if (_game.s[i] != 0 && i != _game.last) {
+          final dist =
+              (_game.xOf(i) - lx).abs() + (_game.yOf(i) - ly).abs();
+          if (dist <= 3) return null;
+        }
+      }
+    }
     final n = _game.n;
     final edge = n >= 13 ? 3 : 2;
     final mid = n ~/ 2;
-    // 大师/高级优先抢空角星位与小目；中级则兼顾星位与天元
+    // 标准围地模式下，高级/大师前 2 手抢星位/小目，中级兼顾星位与天元
     final openings = n >= 13
         ? <int>[
             edge * n + (n - 1 - edge),
@@ -1022,7 +1047,7 @@ class _WeiqiPlayPageState extends State<WeiqiPlayPage> {
             edge * n + (n - 1 - edge),
             (n - 1 - edge) * n + edge,
             (n - 1 - edge) * n + (n - 1 - edge),
-            if (_ruleMode == WqRuleMode.capture || skill < 0.86) mid * n + mid,
+            if (skill < 0.86) mid * n + mid,
           ];
     final candidates =
         openings.where((pt) => _game.s[pt] == 0).toList()..shuffle();
@@ -1231,7 +1256,80 @@ class _WeiqiPlayPageState extends State<WeiqiPlayPage> {
 
   void _updateDanger() {
     _dangerLibs = _atariLibsOf(1);
+    _whiteAtariLibs = _atariLibsOf(2);
+    _recomputeLiveSituation();
     if (mounted) setState(() {});
+  }
+
+  /// 增量计算实时局势评估与拉锯比例（O(N^2) 极快，仅落子/悔棋时触发一次）
+  void _recomputeLiveSituation() {
+    if (_isTerritory) {
+      if (_game.stoneCount() < 2) {
+        _liveBlackArea = 0;
+        _liveWhiteArea = 0;
+        _blackShare = 0.5;
+        _situationLabel = '布局阶段 · 金角银边';
+        return;
+      }
+      final est = WqTerritoryEstimator.estimate(
+        _game,
+        includeInfluence: true,
+      );
+      _liveBlackArea = est.blackArea;
+      _liveWhiteArea = est.whiteArea;
+      final total = est.blackArea + est.whiteTotal;
+      _blackShare = total > 0
+          ? (est.blackArea / total).clamp(0.12, 0.88)
+          : 0.5;
+      final absLead = est.blackLead.abs();
+      if (absLead < 1.0) {
+        _situationLabel = '细棋均势 · 相差不到1目';
+      } else {
+        final who = est.isBlackWin ? '黑方领先' : '白方领先';
+        _situationLabel = '$who ${absLead.toStringAsFixed(1)} 目';
+      }
+    } else {
+      final capDiff = _game.capBlack - _game.capWhite;
+      final atariBoost =
+          (_whiteAtariLibs.isNotEmpty ? 0.35 : 0.0) -
+              (_dangerLibs.isNotEmpty ? 0.35 : 0.0);
+      final target = math.max(1, _winCaptures).toDouble();
+      final ratioDelta = (capDiff + atariBoost) / (target * 1.4);
+      _blackShare = (0.5 + ratioDelta * 0.4).clamp(0.12, 0.88);
+      if (capDiff > 0) {
+        final left = math.max(0, _winCaptures - _game.capBlack);
+        _situationLabel = left <= 1
+            ? '黑领先 $capDiff 子 · 再提1颗即胜！'
+            : '黑方领先 $capDiff 颗提子';
+      } else if (capDiff < 0) {
+        _situationLabel = '白方领先 ${-capDiff} 颗 · 注意守护气数';
+      } else if (_dangerLibs.isNotEmpty) {
+        _situationLabel = '比数持平 ${_game.capBlack}:${_game.capWhite} · 有黑棋被打吃';
+      } else if (_whiteAtariLibs.isNotEmpty) {
+        _situationLabel = '比数持平 ${_game.capBlack}:${_game.capWhite} · 发现白棋破绽';
+      } else {
+        _situationLabel = '吃子均势 ${_game.capBlack} : ${_game.capWhite}（先提$_winCaptures颗胜）';
+      }
+    }
+  }
+
+  /// 点击雷达/近期手数后短暂闪烁指定坐标，方便大棋盘一眼定位
+  void _focusBoardPoints(Set<int> pts, String tip) {
+    if (pts.isEmpty) return;
+    WqSfx.pop();
+    _blinkTimer?.cancel();
+    setState(() {
+      _blink = Set<int>.from(pts);
+      _glowCenter = pts.first;
+    });
+    ToastUtils.showInfo(tip);
+    _blinkTimer = Timer(const Duration(milliseconds: 1600), () {
+      if (!mounted) return;
+      setState(() {
+        _blink = {};
+        _glowCenter = null;
+      });
+    });
   }
 
   void _showCaptureExplanation({
@@ -1742,6 +1840,9 @@ class _WeiqiPlayPageState extends State<WeiqiPlayPage> {
   @override
   Widget build(BuildContext context) {
     final limitMin = _svc.timeLimitMinutes.value;
+    final currentLv = wqAiLevels[
+        _svc.aiLevelIndex.value.clamp(0, wqAiLevels.length - 1)];
+
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) async {
@@ -1755,74 +1856,81 @@ class _WeiqiPlayPageState extends State<WeiqiPlayPage> {
       child: Scaffold(
         backgroundColor: WqTheme.cream,
         body: SafeArea(
-          child: Column(
-            children: [
-              // 顶部状态与专业工具栏
-              Padding(
-                padding: EdgeInsets.fromLTRB(12.w, 8.h, 12.w, 2.h),
-                child: Row(
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final maxW = constraints.maxWidth;
+              final maxH = constraints.maxHeight;
+              // 宽屏/平板/大横屏（宽>=640且宽高比明显偏横）切为左右双栏：左棋盘大尺寸展示、右放全量控制栏
+              final useSplitPane = maxW >= 640 && maxW > maxH * 1.15;
+
+              if (useSplitPane) {
+                final boardSide = math.min(maxH - 6.0, maxW * 0.54);
+                final panelW = maxW - boardSide - 16.0;
+                return Row(
                   children: [
-                    WqIconButton(
-                      icon: Icons.arrow_back_ios_new_rounded,
-                      size: 38,
-                      onTap: () async {
-                        final exit = await _confirmExit();
-                        if (exit && mounted) {
-                          _svc.stopSpeak();
-                          Get.back();
-                        }
-                      },
+                    SizedBox(
+                      width: boardSide,
+                      height: maxH,
+                      child: Padding(
+                        padding: const EdgeInsets.all(3),
+                        child: _buildBoardStack(edgeToEdge: false),
+                      ),
                     ),
-                    SizedBox(width: 6.w),
                     Expanded(
-                      child: Container(
-                        padding: EdgeInsets.symmetric(
-                            horizontal: 8.w, vertical: 6.h),
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          borderRadius: BorderRadius.circular(999),
-                          border: WqTheme.border(),
-                          boxShadow: WqTheme.paperShadow(h: 8.0),
-                        ),
-                        child: Row(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(4, 6, 10, 6),
+                        child: Column(
                           children: [
-                            Container(
-                              padding: EdgeInsets.symmetric(
-                                  horizontal: 7.w, vertical: 2.5.h),
-                              decoration: BoxDecoration(
-                                color: _turn == 1 ? WqTheme.ink : WqTheme.sun,
-                                borderRadius: BorderRadius.circular(999),
-                                border:
-                                    WqTheme.border(),
-                              ),
-                              child: Text(
-                                _scoringPhase
-                                    ? '点目结算'
-                                    : (_isAi
-                                        ? (_turn == 1 ? '你·执黑' : '棋棋·执白')
-                                        : (_turn == 1 ? '孩子·黑' : '家长·白')),
-                                style: TextStyle(
-                                  fontSize: 10.5.sp,
-                                  fontWeight: FontWeight.w900,
-                                  color:
-                                      _turn == 1 ? Colors.white : WqTheme.ink,
+                            SizedBox(
+                              width: panelW,
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                alignment: Alignment.center,
+                                child: SizedBox(
+                                  width: math.max(330.0, panelW),
+                                  child: _buildTopHeaderBar(context),
                                 ),
                               ),
                             ),
-                            SizedBox(width: 6.w),
-                            Flexible(
-                              child: Text(
-                                limitMin > 0
-                                    ? '⚫${_formatClock(_blackSeconds)} ⚪${_formatClock(_whiteSeconds)}'
-                                    : (_isTerritory
-                                        ? '${_game.n}路围地 · 贴${WqTerritoryEstimator.defaultKomi(_game.n, handicap: _game.handicap)}目'
-                                        : '先提 $_winCaptures 颗获胜'),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 10.5.sp,
-                                  fontWeight: FontWeight.w800,
-                                  color: WqTheme.ink,
+                            const SizedBox(height: 6),
+                            _buildVsPlayerBar(
+                              limitMin: limitMin,
+                              aiPersona: currentLv.persona,
+                              richMetrics: maxH >= 520,
+                              stacked: true,
+                            ),
+                            if (maxH >= 520) ...[
+                              const SizedBox(height: 5),
+                              _buildSituationGauge(),
+                            ],
+                            const SizedBox(height: 5),
+                            _buildCoachTipStrip(compact: maxH < 520),
+                            if (maxH >= 540) ...[
+                              const SizedBox(height: 5),
+                              _buildTacticalRadarAndRecentMoves(),
+                            ],
+                            if (!_over && !_scoringPhase) ...[
+                              const SizedBox(height: 5),
+                              SizedBox(
+                                width: panelW,
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: SizedBox(
+                                    width: math.max(330.0, panelW),
+                                    child: _buildQuickTogglesRow(),
+                                  ),
+                                ),
+                              ),
+                            ],
+                            const Spacer(),
+                            SizedBox(
+                              width: panelW,
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                alignment: Alignment.bottomCenter,
+                                child: SizedBox(
+                                  width: math.max(330.0, panelW),
+                                  child: _buildBottomActionBar(),
                                 ),
                               ),
                             ),
@@ -1830,423 +1938,1255 @@ class _WeiqiPlayPageState extends State<WeiqiPlayPage> {
                         ),
                       ),
                     ),
-                    SizedBox(width: 4.w),
-                    // 13/19路大棋盘「十字准星微调 / 直落」一键切换按钮
-                    if (_game.n >= 13) ...[
-                      Obx(() => WqIconButton(
-                            icon: Icons.my_location_rounded,
-                            size: 36,
-                            bgColor: _svc.confirmMove.value
-                                ? WqTheme.sun
-                                : Colors.white,
-                            onTap: () {
-                              _svc.confirmMove.value = !_svc.confirmMove.value;
-                              if (!_svc.confirmMove.value) {
-                                _previewPoint = null;
-                              }
-                              ToastUtils.showInfo(_svc.confirmMove.value
-                                  ? '🎯 已开启十字准星微调选点（防误触）'
-                                  : '⚡ 已切换为点按直接落子（按住拖动仍有放大镜）');
-                              setState(() {});
-                            },
-                          )),
-                      SizedBox(width: 4.w),
-                    ],
-                    // 实时形势判断按钮
-                    WqIconButton(
-                      icon: Icons.grid_view_rounded,
-                      size: 36,
-                      bgColor: (_showTerritoryLive || _scoringPhase)
-                          ? WqTheme.sun
-                          : Colors.white,
-                      onTap: _scoringPhase ? null : _toggleLiveTerritory,
-                    ),
-                    SizedBox(width: 4.w),
-                    // 手数与坐标开关
-                    Obx(() => WqIconButton(
-                          icon: Icons.pin_rounded,
-                          size: 36,
-                          bgColor: _svc.showMoveNumbers.value
-                              ? WqTheme.greenSoft
-                              : Colors.white,
-                          onTap: () {
-                            _svc.showMoveNumbers.value =
-                                !_svc.showMoveNumbers.value;
-                            setState(() {});
-                          },
-                        )),
-                    SizedBox(width: 4.w),
-                    WqIconButton(
-                      icon: Icons.replay_rounded,
-                      size: 36,
-                      onTap: _confirmRestart,
-                    ),
                   ],
-                ),
-              ),
+                );
+              }
 
-              // 棋棋对话气泡区（恒定紧凑高度槽位：常规屏幕锁定 74px 释放更大棋盘，矮屏时弹性防溢出）
-              Flexible(
-                fit: FlexFit.loose,
-                child: Padding(
-                  padding: EdgeInsets.fromLTRB(10.w, 4.h, 10.w, 0),
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 74),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: [
-                      Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          WqPanda(mood: _mood, size: 42),
-                          if (_isAi)
-                            Container(
-                              margin: const EdgeInsets.only(top: 2),
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 5, vertical: 1),
-                              decoration: BoxDecoration(
-                                color: WqTheme.sun,
-                                borderRadius: BorderRadius.circular(999),
-                                border: WqTheme.border(),
-                              ),
-                              child: Obx(() {
-                                final lv = wqAiLevels[_svc.aiLevelIndex.value
-                                    .clamp(0, wqAiLevels.length - 1)];
-                                return Text(
-                                  lv.persona,
-                                  style: const TextStyle(
-                                    fontSize: 8.0,
-                                    fontWeight: FontWeight.w900,
-                                    color: WqTheme.ink,
-                                  ),
-                                );
-                              }),
-                            ),
+              // 竖屏手机模式：物理优先保证棋盘占满 100% 屏幕可用宽度（edgeToEdge 贴边直出），
+              // 先扣除真实必备核心高度(174px)与满宽正方形棋盘(maxW)，仅把真正净余高度分给辅助功能带！
+              final freeH = maxH - maxW - 174.0;
+              final showQuickToggles = freeH >= 36.0;
+              final showRichMetrics = freeH >= 86.0;
+              final showTacticalRadar = freeH >= 132.0;
+
+              return Column(
+                children: [
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(8.w, 4.h, 8.w, 2.h),
+                    child: _buildTopHeaderBar(context),
+                  ),
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(8.w, 1.h, 8.w, 2.h),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _buildVsPlayerBar(
+                          limitMin: limitMin,
+                          aiPersona: currentLv.persona,
+                          richMetrics: showRichMetrics,
+                        ),
+                        if (showRichMetrics) ...[
+                          SizedBox(height: 3.h),
+                          _buildSituationGauge(),
                         ],
-                      ),
-                      SizedBox(width: 6.w),
-                      Expanded(
-                        child: WqBubble(
-                          text: _bubbleText,
-                          speaking: true,
-                          mood: _mood,
-                          maxLines: 3,
-                          fixedHeight: 72.0,
-                          tail: true,
-                          onReplay: () {
-                            WqSfx.pop();
-                            _svc.speak(_bubbleText);
-                          },
-                        ),
-                      ),
-                    ],
+                      ],
+                    ),
+                  ),
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(8.w, 1.h, 8.w, 2.h),
+                    child: _buildCoachTipStrip(compact: !showTacticalRadar),
+                  ),
+                  // 棋盘主体：左右零边距直出，全宽木盘贴满屏幕物理两边，格子最大化
+                  Expanded(
+                    child: _buildBoardStack(edgeToEdge: true),
+                  ),
+                  if (showTacticalRadar)
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(8.w, 3.h, 8.w, 1.h),
+                      child: _buildTacticalRadarAndRecentMoves(),
+                    ),
+                  if (showQuickToggles && !_over && !_scoringPhase)
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(8.w, 2.h, 8.w, 2.h),
+                      child: _buildQuickTogglesRow(),
+                    ),
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(8.w, 2.h, 8.w, 6.h),
+                    child: _buildBottomActionBar(),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 顶部精简导航条：只保留「返回 / 对局规格 / 声音 / 设置」
+  Widget _buildTopHeaderBar(BuildContext context) {
+    return Row(
+      children: [
+        WqIconButton(
+          icon: Icons.arrow_back_ios_new_rounded,
+          size: 34,
+          onTap: () async {
+            final exit = await _confirmExit();
+            if (exit && mounted) {
+              _svc.stopSpeak();
+              Get.back();
+            }
+          },
+        ),
+        SizedBox(width: 6.w),
+        Expanded(
+          child: Container(
+            height: 34,
+            padding: EdgeInsets.symmetric(horizontal: 10.w),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(999),
+              border: WqTheme.border(),
+              boxShadow: WqTheme.paperShadow(h: 4.0),
+            ),
+            child: Row(
+              children: [
+                Flexible(
+                  child: Text(
+                    _scoringPhase
+                        ? '点目结算 · 点死子可调整'
+                        : (_isTerritory
+                            ? '${_game.n}路围地 · 贴${WqTerritoryEstimator.defaultKomi(_game.n, handicap: _game.handicap)}目'
+                            : '${_game.n}路吃子 · 先提$_winCaptures颗胜'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11.5.sp,
+                      fontWeight: FontWeight.w900,
+                      color: WqTheme.ink,
+                    ),
                   ),
                 ),
-              ),
-              ),
-
-              // 棋盘主体（Edge-to-Edge 沉浸宽屏边距 4.w，十字准星确认条悬浮覆盖绝不挤压棋盘）
-              Expanded(
-                child: Padding(
-                  padding: EdgeInsets.fromLTRB(4.w, 2.h, 4.w, 2.h),
-                  child: Stack(
-                    alignment: Alignment.center,
-                    children: [
-                      Center(
-                        child: Obx(() => WeiqiBoardView(
-                              n: _game.n,
-                              controller: _boardCtrl,
-                              stones: _game.s,
-                              lastMove: _game.last,
-                              showCoords: _svc.showCoords.value,
-                              moveNumbers: _buildMoveNumbers(),
-                              territoryOwnerMap:
-                                  (_showTerritoryLive || _scoringPhase)
-                                      ? _scoreSummary?.ownerMap
-                                      : null,
-                              deadStones: _scoringPhase
-                                  ? _deadStones
-                                  : (_showTerritoryLive
-                                      ? (_scoreSummary?.deadStones ?? const {})
-                                      : const {}),
-                              previewPoint: _previewPoint,
-                              previewColor: (!_isAi && _turn == 2) ? 2 : 1,
-                              blinkPoints: {..._blink, ..._endBlink},
-                              glowCenter: _glowCenter,
-                              glowRadius: 22,
-                              ghostStone: _ghostStone,
-                              ghostColor: 1,
-                              ghostStones: _explainGhosts,
-                              breathePoints: _inspectLibs.isNotEmpty
-                                  ? _inspectLibs
-                                  : (_isAi &&
-                                          _svc.remindOn.value &&
-                                          _svc.atariLightsOn.value
-                                      ? _dangerLibs
-                                      : const {}),
-                              breatheWarn: _inspectLibs.isEmpty,
-                              capByBlack: _game.capBlack,
-                              capByWhite: _game.capWhite,
-                              onPointTap: _onTap,
-                            )),
-                      ),
-                      if (_previewPoint != null && !_over && !_scoringPhase)
-                        Positioned(
-                          left: 6.w,
-                          right: 6.w,
-                          bottom: 2.h,
-                          child: TweenAnimationBuilder<double>(
-                            tween: Tween(begin: 0.85, end: 1.0),
-                            duration: const Duration(milliseconds: 360),
-                            curve: Curves.elasticOut,
-                            builder: (context, scale, child) =>
-                                Transform.scale(scale: scale, child: child),
-                            child: Container(
-                              padding: EdgeInsets.symmetric(
-                                  horizontal: 6.w, vertical: 4.h),
-                              decoration: BoxDecoration(
-                                color: WqTheme.card.withValues(alpha: 0.96),
-                                borderRadius: BorderRadius.circular(16.r),
-                                border: WqTheme.border(),
-                                boxShadow: WqTheme.paperShadow(h: 10.0),
-                              ),
-                              child: Row(
-                                children: [
-                                  // 方向微调按钮组（左/上/下/右）
-                                  _dpadButton(Icons.keyboard_arrow_left_rounded,
-                                      () => _nudgePreview(-1, 0)),
-                                  SizedBox(width: 3.w),
-                                  _dpadButton(Icons.keyboard_arrow_up_rounded,
-                                      () => _nudgePreview(0, -1)),
-                                  SizedBox(width: 3.w),
-                                  _dpadButton(Icons.keyboard_arrow_down_rounded,
-                                      () => _nudgePreview(0, 1)),
-                                  SizedBox(width: 3.w),
-                                  _dpadButton(
-                                      Icons.keyboard_arrow_right_rounded,
-                                      () => _nudgePreview(1, 0)),
-                                  SizedBox(width: 6.w),
-                                  Expanded(
-                                    child: WqPrimaryButton(
-                                      text:
-                                          '✓ 落子(${wqCoordLabel(_previewPoint!, _game.n)})',
-                                      height: 36.h,
-                                      fontSize: 12.5.sp,
-                                      color: WqTheme.sun,
-                                      onTap: _confirmPreviewMove,
-                                    ),
-                                  ),
-                                  SizedBox(width: 5.w),
-                                  WqIconButton(
-                                    icon: Icons.close_rounded,
-                                    size: 34,
-                                    onTap: () =>
-                                        setState(() => _previewPoint = null),
-                                  ),
-                                ],
-                              ),
-                            ),
+                if (_game.n >= 13 && !_over && !_scoringPhase) ...[
+                  SizedBox(width: 5.w),
+                  Obx(() => Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 5, vertical: 1),
+                        decoration: BoxDecoration(
+                          color: _svc.confirmMove.value
+                              ? WqTheme.sunSoft
+                              : WqTheme.greenSoft,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          _svc.confirmMove.value ? '准星' : '直落',
+                          style: const TextStyle(
+                            fontSize: 9,
+                            fontWeight: FontWeight.w900,
+                            color: WqTheme.ink,
                           ),
                         ),
+                      )),
+                ],
+              ],
+            ),
+          ),
+        ),
+        SizedBox(width: 6.w),
+        Obx(() {
+          final soundOn = _svc.voiceOn.value || _svc.sfxOn.value;
+          return _topPillButton(
+            icon:
+                soundOn ? Icons.volume_up_rounded : Icons.volume_off_rounded,
+            label: soundOn ? '声音' : '静音',
+            bgColor: soundOn ? WqTheme.greenSoft : Colors.white,
+            onTap: () {
+              final next = !soundOn;
+              _svc.voiceOn.value = next;
+              _svc.sfxOn.value = next;
+              ToastUtils.showInfo(
+                  next ? '🔊 已开启讲解语音与落子音效' : '🔇 已切换为静音模式');
+            },
+          );
+        }),
+        SizedBox(width: 6.w),
+        _topPillButton(
+          icon: Icons.tune_rounded,
+          label: '设置',
+          bgColor: WqTheme.sunSoft,
+          onTap: () => _showGameSettingsSheet(context),
+        ),
+      ],
+    );
+  }
 
-                      // 终局瞬间醒目胜负横幅浮层（点击直接查看战报，彻底消除终局停在盘面以为卡住的困惑）
-                      if (_over && !_scoringPhase)
-                        Positioned(
-                          left: 10.w,
-                          right: 10.w,
-                          bottom: 4.h,
-                          child: TweenAnimationBuilder<double>(
-                            tween: Tween(begin: 0.82, end: 1.0),
-                            duration: const Duration(milliseconds: 460),
-                            curve: Curves.elasticOut,
-                            builder: (context, scale, child) =>
-                                Transform.scale(scale: scale, child: child),
-                            child: GestureDetector(
-                              onTap: _showSettlement,
-                              child: Container(
-                                padding: EdgeInsets.symmetric(
-                                    horizontal: 14.w, vertical: 8.h),
-                                decoration: BoxDecoration(
-                                  color: _endResult == 'win'
-                                      ? WqTheme.sun
-                                      : WqTheme.greenSoft,
-                                  borderRadius: BorderRadius.circular(18.r),
-                                  border: WqTheme.border(),
-                                  boxShadow: WqTheme.paperShadow(h: 12.0),
-                                ),
-                                child: Row(
-                                  children: [
-                                    Text(
-                                      _endResult == 'win' ? '🏆' : '🎉',
-                                      style: TextStyle(fontSize: 20.sp),
-                                    ),
-                                    SizedBox(width: 8.w),
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Text(
-                                            _endResult == 'win'
-                                                ? '本局获胜 · 棋局已结束！'
-                                                : '本局结束 · 棋棋为你记好复盘笔记啦！',
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              fontSize: 13.sp,
-                                              fontWeight: FontWeight.w900,
-                                              color: WqTheme.ink,
-                                            ),
-                                          ),
-                                          Text(
-                                            _endScoreSummaryText,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              fontSize: 10.5.sp,
-                                              fontWeight: FontWeight.w700,
-                                              color: WqTheme.inkSoft,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                    Container(
-                                      padding: EdgeInsets.symmetric(
-                                          horizontal: 10.w, vertical: 5.h),
-                                      decoration: BoxDecoration(
-                                        color: WqTheme.coral,
-                                        borderRadius:
-                                            BorderRadius.circular(999),
-                                      ),
-                                      child: Text(
-                                        '战报 ›',
-                                        style: TextStyle(
-                                          fontSize: 11.5.sp,
-                                          fontWeight: FontWeight.w900,
-                                          color: Colors.white,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
+  /// 恒定高度小熊猫教练提示条（短按重听语音，长按查看全部内容）
+  Widget _buildCoachTipStrip({bool compact = false}) {
+    return GestureDetector(
+      onTap: () {
+        WqSfx.pop();
+        _svc.speak(_bubbleText);
+      },
+      onLongPress: _showFullTipDialog,
+      child: Container(
+        constraints: BoxConstraints(
+          minHeight: compact ? 34 : 38,
+          maxHeight: compact ? 38 : 42,
+        ),
+        padding: EdgeInsets.symmetric(horizontal: 8.w, vertical: 2.h),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(12.r),
+          border: WqTheme.border(),
+          boxShadow: WqTheme.paperShadow(h: 4.0),
+        ),
+        child: Row(
+          children: [
+            WqPanda(mood: _mood, size: compact ? 26 : 28),
+            SizedBox(width: 6.w),
+            Expanded(
+              child: Text(
+                _bubbleText,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 10.6.sp,
+                  height: 1.18,
+                  fontWeight: FontWeight.w800,
+                  color: WqTheme.ink,
                 ),
               ),
+            ),
+            SizedBox(width: 4.w),
+            Container(
+              padding: const EdgeInsets.all(3),
+              decoration: BoxDecoration(
+                color: WqTheme.cream,
+                shape: BoxShape.circle,
+                border: WqTheme.border(),
+              ),
+              child: const Icon(
+                Icons.volume_up_rounded,
+                size: 13,
+                color: WqTheme.ink,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
-              // 底部商业级操作栏
-              Padding(
-                padding: EdgeInsets.fromLTRB(12.w, 2.h, 12.w, 10.h),
+  /// 棋盘叠加舞台（包含全宽棋盘本体、13/19路准星微调浮条、终局胜负直达横幅）
+  Widget _buildBoardStack({required bool edgeToEdge}) {
+    return Stack(
+      alignment: Alignment.center,
+      children: [
+        Center(
+          child: Obx(() => WeiqiBoardView(
+                n: _game.n,
+                controller: _boardCtrl,
+                stones: _game.s,
+                lastMove: _game.last,
+                showCoords: _svc.showCoords.value,
+                showCaptureBar: false,
+                edgeToEdge: edgeToEdge,
+                moveNumbers: _buildMoveNumbers(),
+                territoryOwnerMap: (_showTerritoryLive || _scoringPhase)
+                    ? _scoreSummary?.ownerMap
+                    : null,
+                deadStones: _scoringPhase
+                    ? _deadStones
+                    : (_showTerritoryLive
+                        ? (_scoreSummary?.deadStones ?? const {})
+                        : const {}),
+                previewPoint: _previewPoint,
+                previewColor: (!_isAi && _turn == 2) ? 2 : 1,
+                blinkPoints: {..._blink, ..._endBlink},
+                glowCenter: _glowCenter,
+                glowRadius: 22,
+                ghostStone: _ghostStone,
+                ghostColor: 1,
+                ghostStones: _explainGhosts,
+                breathePoints: _inspectLibs.isNotEmpty
+                    ? _inspectLibs
+                    : (_isAi &&
+                            _svc.remindOn.value &&
+                            _svc.atariLightsOn.value
+                        ? _dangerLibs
+                        : const {}),
+                breatheWarn: _inspectLibs.isEmpty,
+                capByBlack: _game.capBlack,
+                capByWhite: _game.capWhite,
+                onPointTap: _onTap,
+              )),
+        ),
+        if (_previewPoint != null && !_over && !_scoringPhase)
+          Positioned(
+            left: 6.w,
+            right: 6.w,
+            bottom: 4.h,
+            child: TweenAnimationBuilder<double>(
+              tween: Tween(begin: 0.85, end: 1.0),
+              duration: const Duration(milliseconds: 360),
+              curve: Curves.elasticOut,
+              builder: (context, scale, child) =>
+                  Transform.scale(scale: scale, child: child),
+              child: Container(
+                padding: EdgeInsets.symmetric(horizontal: 6.w, vertical: 4.h),
+                decoration: BoxDecoration(
+                  color: WqTheme.card.withValues(alpha: 0.96),
+                  borderRadius: BorderRadius.circular(16.r),
+                  border: WqTheme.border(),
+                  boxShadow: WqTheme.paperShadow(h: 10.0),
+                ),
                 child: Row(
                   children: [
-                    if (_scoringPhase) ...[
-                      _actionButton(
-                        emoji: '✓',
-                        label: '确认结算',
-                        sub: '生成胜负战报',
-                        color: WqTheme.green,
-                        onTap: _confirmTerritoryResult,
-                      ),
-                      SizedBox(width: 8.w),
-                      _actionButton(
-                        emoji: '↩',
-                        label: '继续下棋',
-                        sub: '退出点目',
-                        color: Colors.white,
-                        onTap: () => setState(() {
-                          _scoringPhase = false;
-                          _scoreSummary = null;
-                        }),
-                      ),
-                    ] else if (_over) ...[
-                      _actionButton(
-                        emoji: '📋',
-                        label: '看看战报',
-                        sub: '3+1复盘卡',
+                    _dpadButton(Icons.keyboard_arrow_left_rounded,
+                        () => _nudgePreview(-1, 0)),
+                    SizedBox(width: 3.w),
+                    _dpadButton(Icons.keyboard_arrow_up_rounded,
+                        () => _nudgePreview(0, -1)),
+                    SizedBox(width: 3.w),
+                    _dpadButton(Icons.keyboard_arrow_down_rounded,
+                        () => _nudgePreview(0, 1)),
+                    SizedBox(width: 3.w),
+                    _dpadButton(Icons.keyboard_arrow_right_rounded,
+                        () => _nudgePreview(1, 0)),
+                    SizedBox(width: 6.w),
+                    Expanded(
+                      child: WqPrimaryButton(
+                        text: '✓ 落子(${wqCoordLabel(_previewPoint!, _game.n)})',
+                        height: 36.h,
+                        fontSize: 12.5.sp,
                         color: WqTheme.sun,
-                        onTap: _showSettlement,
+                        onTap: _confirmPreviewMove,
+                      ),
+                    ),
+                    SizedBox(width: 5.w),
+                    WqIconButton(
+                      icon: Icons.close_rounded,
+                      size: 34,
+                      onTap: () => setState(() => _previewPoint = null),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        if (_over && !_scoringPhase)
+          Positioned(
+            left: 10.w,
+            right: 10.w,
+            bottom: 4.h,
+            child: TweenAnimationBuilder<double>(
+              tween: Tween(begin: 0.82, end: 1.0),
+              duration: const Duration(milliseconds: 460),
+              curve: Curves.elasticOut,
+              builder: (context, scale, child) =>
+                  Transform.scale(scale: scale, child: child),
+              child: GestureDetector(
+                onTap: _showSettlement,
+                child: Container(
+                  padding:
+                      EdgeInsets.symmetric(horizontal: 14.w, vertical: 8.h),
+                  decoration: BoxDecoration(
+                    color: _endResult == 'win'
+                        ? WqTheme.sun
+                        : WqTheme.greenSoft,
+                    borderRadius: BorderRadius.circular(18.r),
+                    border: WqTheme.border(),
+                    boxShadow: WqTheme.paperShadow(h: 12.0),
+                  ),
+                  child: Row(
+                    children: [
+                      Text(
+                        _endResult == 'win' ? '🏆' : '🎉',
+                        style: TextStyle(fontSize: 20.sp),
                       ),
                       SizedBox(width: 8.w),
-                      _actionButton(
-                        emoji: '🎬',
-                        label: '逐手复盘',
-                        sub: '含试下研究',
-                        color: WqTheme.greenSoft,
-                        onTap: () => Get.to(() => WeiqiReplayPage(
-                              moves: _replayMoves,
-                              notes: _replayNotes,
-                              marks: _replayMarks,
-                              grades: _replayGrades,
-                              better: _replayBetter,
-                              n: _game.n,
-                            )),
-                      ),
-                      SizedBox(width: 8.w),
-                      _actionButton(
-                        emoji: '🔄',
-                        label: '再来一局',
-                        sub: '重新开始',
-                        color: Colors.white,
-                        onTap: _resetGame,
-                      ),
-                    ] else ...[
-                      if (_isAi)
-                        _actionButton(
-                          emoji: '💡',
-                          label: '问棋棋',
-                          sub: '剩 $_helpLeft 次',
-                          color: WqTheme.sun,
-                          onTap: _useHelp,
-                        )
-                      else
-                        _actionButton(
-                          emoji: _turn == 1 ? '⚫' : '⚪',
-                          label: '轮到${_turn == 1 ? '孩子' : '家长'}',
-                          sub: '点棋盘落子',
-                          color:
-                              _turn == 1 ? WqTheme.sunSoft : WqTheme.skySoft,
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              _endResult == 'win'
+                                  ? '本局获胜 · 棋局已结束！'
+                                  : '本局结束 · 棋棋为你记好复盘笔记啦！',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 13.sp,
+                                fontWeight: FontWeight.w900,
+                                color: WqTheme.ink,
+                              ),
+                            ),
+                            Text(
+                              _endScoreSummaryText,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 10.5.sp,
+                                fontWeight: FontWeight.w700,
+                                color: WqTheme.inkSoft,
+                              ),
+                            ),
+                          ],
                         ),
-                      SizedBox(width: 6.w),
-                      if (_isTerritory) ...[
-                        _actionButton(
-                          emoji: '⏸',
-                          label: '虚手',
-                          sub: '停一手Pass',
-                          color: WqTheme.pinkSoft,
-                          onTap: _handlePass,
-                        ),
-                        SizedBox(width: 6.w),
-                      ],
-                      _actionButton(
-                        emoji: '↩',
-                        label: '悔棋',
-                        sub: '退回一步',
-                        color: Colors.white,
-                        onTap: _undo,
                       ),
-                      SizedBox(width: 6.w),
-                      _actionButton(
-                        emoji: _isTerritory ? '🧮' : '✓',
-                        label: _isTerritory ? '点目' : '结束',
-                        sub: _isTerritory ? '数子判胜负' : '生成复盘卡',
-                        color: WqTheme.greenSoft,
-                        onTap: () => _isTerritory
-                            ? _enterScoringPhase()
-                            : _endGame('review'),
+                      Container(
+                        padding: EdgeInsets.symmetric(
+                            horizontal: 10.w, vertical: 5.h),
+                        decoration: BoxDecoration(
+                          color: WqTheme.coral,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          '战报 ›',
+                          style: TextStyle(
+                            fontSize: 11.5.sp,
+                            fontWeight: FontWeight.w900,
+                            color: Colors.white,
+                          ),
+                        ),
                       ),
                     ],
-                  ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  /// 底部一目了然大字中文核心操作栏
+  Widget _buildBottomActionBar() {
+    return Row(
+      children: [
+        if (_scoringPhase) ...[
+          _actionButton(
+            emoji: '✓',
+            label: '确认结算',
+            sub: '生成胜负战报',
+            color: WqTheme.green,
+            onTap: _confirmTerritoryResult,
+          ),
+          SizedBox(width: 8.w),
+          _actionButton(
+            emoji: '↩',
+            label: '继续下棋',
+            sub: '退出点目',
+            color: Colors.white,
+            onTap: () => setState(() {
+              _scoringPhase = false;
+              _scoreSummary = null;
+            }),
+          ),
+        ] else if (_over) ...[
+          _actionButton(
+            emoji: '📋',
+            label: '看看战报',
+            sub: '3+1复盘卡',
+            color: WqTheme.sun,
+            onTap: _showSettlement,
+          ),
+          SizedBox(width: 8.w),
+          _actionButton(
+            emoji: '🎬',
+            label: '逐手复盘',
+            sub: '含试下研究',
+            color: WqTheme.greenSoft,
+            onTap: () => Get.to(() => WeiqiReplayPage(
+                  moves: _replayMoves,
+                  notes: _replayNotes,
+                  marks: _replayMarks,
+                  grades: _replayGrades,
+                  better: _replayBetter,
+                  n: _game.n,
+                )),
+          ),
+          SizedBox(width: 8.w),
+          _actionButton(
+            emoji: '🔄',
+            label: '再来一局',
+            sub: '重新开始',
+            color: Colors.white,
+            onTap: _resetGame,
+          ),
+        ] else ...[
+          if (_isAi)
+            _actionButton(
+              emoji: '💡',
+              label: '问棋棋',
+              sub: '剩 $_helpLeft 次',
+              color: WqTheme.sun,
+              onTap: _useHelp,
+            )
+          else
+            _actionButton(
+              emoji: '🔄',
+              label: '重开',
+              sub: '重新开局',
+              color: WqTheme.sunSoft,
+              onTap: _confirmRestart,
+            ),
+          SizedBox(width: 6.w),
+          if (_isTerritory) ...[
+            _actionButton(
+              emoji: '⏸',
+              label: '停一手',
+              sub: '轮给对方',
+              color: WqTheme.pinkSoft,
+              onTap: _handlePass,
+            ),
+            SizedBox(width: 6.w),
+          ],
+          _actionButton(
+            emoji: '↩',
+            label: '悔棋',
+            sub: '退回一步',
+            color: Colors.white,
+            onTap: _undo,
+          ),
+          SizedBox(width: 6.w),
+          _actionButton(
+            emoji: _isTerritory ? '🏁' : '✓',
+            label: _isTerritory ? '点目' : '结束',
+            sub: _isTerritory ? '算地分胜负' : '生成复盘卡',
+            color: WqTheme.greenSoft,
+            onTap: () =>
+                _isTerritory ? _enterScoringPhase() : _endGame('review'),
+          ),
+        ],
+      ],
+    );
+  }
+
+  /// 顶部带图标+文字说明的胶囊按钮
+  Widget _topPillButton({
+    required IconData icon,
+    required String label,
+    required Color bgColor,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        height: 34,
+        padding: EdgeInsets.symmetric(horizontal: 9.w),
+        decoration: BoxDecoration(
+          color: bgColor,
+          borderRadius: BorderRadius.circular(999),
+          border: WqTheme.border(),
+          boxShadow: WqTheme.paperShadow(h: 4.0),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 15, color: WqTheme.ink),
+            SizedBox(width: 3.w),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 11.sp,
+                fontWeight: FontWeight.w900,
+                color: WqTheme.ink,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 双人对阵战况卡片：支持横排双卡（竖屏）与整行竖堆双卡（宽屏右栏），展示双方身份、提子进度与棋钟
+  Widget _buildVsPlayerBar({
+    required int limitMin,
+    required String aiPersona,
+    bool richMetrics = false,
+    bool stacked = false,
+  }) {
+    final blackActive = !_over && !_scoringPhase && _turn == 1;
+    final whiteActive = !_over && !_scoringPhase && _turn == 2;
+
+    if (stacked) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _playerBadge(
+            isBlack: true,
+            name: _isAi ? '我 · 黑棋' : '孩子 · 黑',
+            captures: _game.capBlack,
+            areaEstimate: _liveBlackArea,
+            clockText: limitMin > 0 ? _formatClock(_blackSeconds) : null,
+            active: blackActive,
+            richMetrics: richMetrics,
+          ),
+          const SizedBox(height: 4),
+          _playerBadge(
+            isBlack: false,
+            name: _isAi ? aiPersona : '家长 · 白',
+            captures: _game.capWhite,
+            areaEstimate: _liveWhiteArea,
+            clockText: limitMin > 0 ? _formatClock(_whiteSeconds) : null,
+            active: whiteActive,
+            richMetrics: richMetrics,
+          ),
+        ],
+      );
+    }
+
+    return Row(
+      children: [
+        Expanded(
+          child: _playerBadge(
+            isBlack: true,
+            name: _isAi ? '我 · 黑棋' : '孩子 · 黑',
+            captures: _game.capBlack,
+            areaEstimate: _liveBlackArea,
+            clockText: limitMin > 0 ? _formatClock(_blackSeconds) : null,
+            active: blackActive,
+            richMetrics: richMetrics,
+          ),
+        ),
+        SizedBox(width: 6.w),
+        GestureDetector(
+          onTap: () => ToastUtils.showInfo(
+            '当前第 ${_replayMoves.length} 手 · $_situationLabel',
+          ),
+          child: Container(
+            padding: EdgeInsets.symmetric(
+                horizontal: 8.w, vertical: richMetrics ? 7.h : 5.h),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(12.r),
+              border: WqTheme.border(),
+              boxShadow: WqTheme.paperShadow(h: 4.0),
+            ),
+            child: Text(
+              '第${_replayMoves.length}手',
+              style: TextStyle(
+                fontSize: 10.sp.clamp(9.0, 12.0),
+                fontWeight: FontWeight.w900,
+                color: WqTheme.ink,
+              ),
+            ),
+          ),
+        ),
+        SizedBox(width: 6.w),
+        Expanded(
+          child: _playerBadge(
+            isBlack: false,
+            name: _isAi ? aiPersona : '家长 · 白',
+            captures: _game.capWhite,
+            areaEstimate: _liveWhiteArea,
+            clockText: limitMin > 0 ? _formatClock(_whiteSeconds) : null,
+            active: whiteActive,
+            richMetrics: richMetrics,
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 单个选手战况卡（带字号与空间溢出防护）
+  Widget _playerBadge({
+    required bool isBlack,
+    required String name,
+    required int captures,
+    required int areaEstimate,
+    required String? clockText,
+    required bool active,
+    required bool richMetrics,
+  }) {
+    final primaryText = active && isBlack ? Colors.white : WqTheme.ink;
+    final subText = active && isBlack ? WqTheme.sunSoft : WqTheme.inkSoft;
+
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 220),
+      padding: EdgeInsets.symmetric(horizontal: 8, vertical: richMetrics ? 5 : 4),
+      decoration: BoxDecoration(
+        color: active ? (isBlack ? WqTheme.ink : WqTheme.sun) : Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: WqTheme.border(),
+        boxShadow: active ? WqTheme.paperShadow(h: 5.0) : null,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 11,
+                height: 11,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: isBlack ? WqTheme.stoneBlackB : WqTheme.stoneWhiteA,
+                  border: Border.all(
+                    color: active && isBlack ? Colors.white : WqTheme.ink,
+                    width: 1.5,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 5),
+              Expanded(
+                child: Text(
+                  name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 10.5.sp.clamp(9.5, 13.0),
+                    fontWeight: FontWeight.w900,
+                    color: primaryText,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 4),
+              Text(
+                clockText ??
+                    (_isTerritory ? '提$captures' : '提$captures/$_winCaptures'),
+                style: TextStyle(
+                  fontSize: 9.5.sp.clamp(8.5, 11.5),
+                  fontWeight: FontWeight.w800,
+                  color: subText,
                 ),
               ),
             ],
           ),
+          if (richMetrics) ...[
+            const SizedBox(height: 3),
+            Row(
+              children: [
+                Expanded(
+                  child: (!_isTerritory && _winCaptures <= 6)
+                      ? Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            for (var idx = 0; idx < _winCaptures; idx++)
+                              Container(
+                                width: 7,
+                                height: 7,
+                                margin: const EdgeInsets.only(right: 3),
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: idx < captures
+                                      ? (isBlack ? WqTheme.sun : WqTheme.coral)
+                                      : subText.withValues(alpha: 0.2),
+                                  border: Border.all(
+                                    color: idx < captures
+                                        ? primaryText
+                                        : subText.withValues(alpha: 0.45),
+                                    width: 1,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        )
+                      : Text(
+                          _isTerritory
+                              ? '盘面约 $areaEstimate 目'
+                              : '还差 ${math.max(0, _winCaptures - captures)} 颗胜',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 9.sp.clamp(8.0, 11.0),
+                            fontWeight: FontWeight.w700,
+                            color: subText,
+                          ),
+                        ),
+                ),
+                const SizedBox(width: 4),
+                Flexible(
+                  fit: FlexFit.loose,
+                  child: Text(
+                    active ? '● 思考中' : (_isTerritory ? '地盘' : '目标'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 8.5.sp.clamp(8.0, 10.5),
+                      fontWeight: FontWeight.w800,
+                      color: active
+                          ? (isBlack ? WqTheme.greenBright : WqTheme.coral)
+                          : subText.withValues(alpha: 0.75),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// 双色实时局势拉锯对比条（直观播报双方领先目数/提子优势）
+  Widget _buildSituationGauge() {
+    return Container(
+      height: 20,
+      decoration: BoxDecoration(
+        color: WqTheme.sunSoft,
+        borderRadius: BorderRadius.circular(999),
+        border: WqTheme.border(),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          Positioned.fill(
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: AnimatedFractionallySizedBox(
+                duration: const Duration(milliseconds: 350),
+                curve: Curves.easeOutCubic,
+                widthFactor: _blackShare,
+                heightFactor: 1.0,
+                child: Container(color: WqTheme.ink),
+              ),
+            ),
+          ),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 1),
+            decoration: BoxDecoration(
+              color: Colors.white.withValues(alpha: 0.92),
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: WqTheme.ink, width: 1.2),
+            ),
+            child: Text(
+              _situationLabel,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 9.5.sp,
+                fontWeight: FontWeight.w900,
+                color: WqTheme.ink,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 棋盘下方第1层：战场气数雷达 + 最近 3 手快速定位（大棋盘找上一手、找危急打吃点一秒直达）
+  Widget _buildTacticalRadarAndRecentMoves() {
+    final hasOwnDanger = _dangerLibs.isNotEmpty;
+    final hasEnemyWeak = !hasOwnDanger && _whiteAtariLibs.isNotEmpty;
+    final radarBg = hasOwnDanger
+        ? WqTheme.coralSoft
+        : (hasEnemyWeak ? WqTheme.sunSoft : WqTheme.greenSoft);
+    final radarLabel = hasOwnDanger
+        ? '🚨 危！剩1气·定位'
+        : (hasEnemyWeak ? '🔥 白剩1气·瞄准' : '✅ 点棋可查气数');
+
+    final recentCount = math.min(3, _replayMoves.length);
+    final recentStart = _replayMoves.length - recentCount;
+
+    return Container(
+      padding: EdgeInsets.symmetric(horizontal: 8.w, vertical: 5.h),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14.r),
+        border: WqTheme.border(),
+        boxShadow: WqTheme.paperShadow(h: 4.0),
+      ),
+      child: Row(
+        children: [
+          GestureDetector(
+            onTap: () {
+              if (hasOwnDanger) {
+                _focusBoardPoints(
+                  _dangerLibs,
+                  '🚨 红灯闪烁处只剩最后1口气，赶紧长气逃跑！',
+                );
+              } else if (hasEnemyWeak) {
+                _focusBoardPoints(
+                  _whiteAtariLibs,
+                  '🔥 发现破绽！白棋仅剩这1口气，可尝试吃掉它！',
+                );
+              } else {
+                ToastUtils.showInfo('💡 轻点棋盘上的任意棋子，就能看到这片棋有几口气');
+              }
+            },
+            child: Container(
+              padding: EdgeInsets.symmetric(horizontal: 8.w, vertical: 4.h),
+              decoration: BoxDecoration(
+                color: radarBg,
+                borderRadius: BorderRadius.circular(999),
+                border: WqTheme.border(),
+              ),
+              child: Text(
+                radarLabel,
+                style: TextStyle(
+                  fontSize: 10.sp,
+                  fontWeight: FontWeight.w900,
+                  color: WqTheme.ink,
+                ),
+              ),
+            ),
+          ),
+          SizedBox(width: 6.w),
+          Expanded(
+            child: recentCount == 0
+                ? Align(
+                    alignment: Alignment.centerRight,
+                    child: Text(
+                      '等待黑棋第 1 手落子',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 10.sp,
+                        fontWeight: FontWeight.w700,
+                        color: WqTheme.inkSoft,
+                      ),
+                    ),
+                  )
+                : SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    reverse: true,
+                    child: Row(
+                      children: [
+                        for (var i = recentStart; i < _replayMoves.length; i++)
+                          GestureDetector(
+                            onTap: () => _focusBoardPoints(
+                              {_replayMoves[i].point},
+                              '已为你闪光定位第 ${i + 1} 手（${wqCoordLabel(_replayMoves[i].point, _game.n)}）',
+                            ),
+                            child: Container(
+                              margin: EdgeInsets.only(left: 4.w),
+                              padding: EdgeInsets.symmetric(
+                                  horizontal: 6.w, vertical: 3.h),
+                              decoration: BoxDecoration(
+                                color: i == _replayMoves.length - 1
+                                    ? WqTheme.sunSoft
+                                    : WqTheme.cream,
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(
+                                    color: WqTheme.ink.withValues(alpha: 0.45)),
+                              ),
+                              child: Text(
+                                '${_replayMoves[i].color == 1 ? '⚫' : '⚪'}${i + 1}·${wqCoordLabel(_replayMoves[i].point, _game.n)}',
+                                style: TextStyle(
+                                  fontSize: 9.5.sp,
+                                  fontWeight: FontWeight.w800,
+                                  color: WqTheme.ink,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 棋盘下方第2层：高频中文快捷辅助开关带（单手拇指顺手直接开关手数/坐标/领地/准星）
+  Widget _buildQuickTogglesRow() {
+    return Obx(() => Row(
+          children: [
+            Expanded(
+              child: _quickToggleChip(
+                label: '🔢 手数',
+                active: _svc.showMoveNumbers.value,
+                onTap: () {
+                  _svc.showMoveNumbers.value = !_svc.showMoveNumbers.value;
+                  setState(() {});
+                },
+              ),
+            ),
+            SizedBox(width: 5.w),
+            Expanded(
+              child: _quickToggleChip(
+                label: '🗺️ 坐标',
+                active: _svc.showCoords.value,
+                onTap: () {
+                  _svc.showCoords.value = !_svc.showCoords.value;
+                  setState(() {});
+                },
+              ),
+            ),
+            SizedBox(width: 5.w),
+            Expanded(
+              child: _isTerritory
+                  ? _quickToggleChip(
+                      label: '📊 看领地',
+                      active: _showTerritoryLive,
+                      onTap: _toggleLiveTerritory,
+                    )
+                  : _quickToggleChip(
+                      label: '🚨 危险灯',
+                      active: _svc.atariLightsOn.value,
+                      onTap: () {
+                        _svc.atariLightsOn.value = !_svc.atariLightsOn.value;
+                        setState(() {});
+                      },
+                    ),
+            ),
+            SizedBox(width: 5.w),
+            Expanded(
+              child: _game.n >= 13
+                  ? _quickToggleChip(
+                      label: '🎯 准星',
+                      active: _svc.confirmMove.value,
+                      onTap: () {
+                        _svc.confirmMove.value = !_svc.confirmMove.value;
+                        if (!_svc.confirmMove.value) _previewPoint = null;
+                        setState(() {});
+                      },
+                    )
+                  : _quickToggleChip(
+                      label: '🔄 重开',
+                      active: false,
+                      onTap: _confirmRestart,
+                    ),
+            ),
+          ],
+        ));
+  }
+
+  Widget _quickToggleChip({
+    required String label,
+    required bool active,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: () {
+        WqSfx.pop();
+        onTap();
+      },
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        padding: EdgeInsets.symmetric(vertical: 6.h, horizontal: 2.w),
+        decoration: BoxDecoration(
+          color: active ? WqTheme.greenSoft : Colors.white,
+          borderRadius: BorderRadius.circular(11.r),
+          border: WqTheme.border(),
+          boxShadow: active ? null : WqTheme.paperShadow(h: 3.0),
         ),
+        alignment: Alignment.center,
+        child: Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: 10.sp,
+            fontWeight: FontWeight.w900,
+            color: WqTheme.ink,
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 弹出清晰中文标题+功能说明的「对局辅助设置」底部面板
+  void _showGameSettingsSheet(BuildContext context) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => Container(
+        padding: EdgeInsets.fromLTRB(
+          16.w,
+          14.h,
+          16.w,
+          MediaQuery.of(ctx).padding.bottom + 14.h,
+        ),
+        decoration: BoxDecoration(
+          color: WqTheme.cream,
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24.r)),
+          border: WqTheme.border(),
+        ),
+        child: Obx(() => Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      '⚙️ 对局辅助设置',
+                      style: TextStyle(
+                        fontSize: 16.sp,
+                        fontWeight: FontWeight.w900,
+                        color: WqTheme.ink,
+                      ),
+                    ),
+                    const Spacer(),
+                    WqIconButton(
+                      icon: Icons.close_rounded,
+                      size: 32,
+                      onTap: () => Navigator.of(ctx).pop(),
+                    ),
+                  ],
+                ),
+                SizedBox(height: 10.h),
+                if (_game.n >= 13)
+                  _settingSwitchTile(
+                    title: '🎯 十字准星二次确认',
+                    subtitle: _svc.confirmMove.value
+                        ? '已开启：点棋盘先出现方向微调框，点「落子」才真正下棋'
+                        : '已关闭：点按棋盘交叉点直接落子',
+                    value: _svc.confirmMove.value,
+                    onChanged: (v) {
+                      _svc.confirmMove.value = v;
+                      if (!v) _previewPoint = null;
+                      setState(() {});
+                    },
+                  ),
+                _settingSwitchTile(
+                  title: '🔢 显示落子手数',
+                  subtitle: '在棋子上标出第 1、2、3 手，方便复盘看顺序',
+                  value: _svc.showMoveNumbers.value,
+                  onChanged: (v) {
+                    _svc.showMoveNumbers.value = v;
+                    setState(() {});
+                  },
+                ),
+                _settingSwitchTile(
+                  title: '🗺️ 显示棋盘坐标',
+                  subtitle: '在棋盘边缘标出 A~T 和 1~19 坐标编号',
+                  value: _svc.showCoords.value,
+                  onChanged: (v) {
+                    _svc.showCoords.value = v;
+                    setState(() {});
+                  },
+                ),
+                if (_isAi)
+                  _settingSwitchTile(
+                    title: '🚨 危险叫吃红灯提示',
+                    subtitle: '你的棋子只剩最后一口气时亮红圈提醒你赶紧逃跑',
+                    value: _svc.atariLightsOn.value,
+                    onChanged: (v) {
+                      _svc.atariLightsOn.value = v;
+                      setState(() {});
+                    },
+                  ),
+                _settingSwitchTile(
+                  title: '🎙️ 棋棋语音讲解',
+                  subtitle: '下棋时小熊猫棋棋实时朗读鼓励与提示',
+                  value: _svc.voiceOn.value,
+                  onChanged: (v) => _svc.voiceOn.value = v,
+                ),
+                SizedBox(height: 10.h),
+                Row(
+                  children: [
+                    if (_isTerritory && !_scoringPhase) ...[
+                      Expanded(
+                        child: WqPrimaryButton(
+                          text: _showTerritoryLive ? '隐藏领地预测' : '🗺️ 看看谁地盘大',
+                          height: 42.h,
+                          fontSize: 12.5.sp,
+                          color: WqTheme.greenSoft,
+                          onTap: () {
+                            Navigator.of(ctx).pop();
+                            _toggleLiveTerritory();
+                          },
+                        ),
+                      ),
+                      SizedBox(width: 8.w),
+                    ],
+                    Expanded(
+                      child: WqPrimaryButton(
+                        text: '🔄 重新开一局',
+                        height: 42.h,
+                        fontSize: 12.5.sp,
+                        color: WqTheme.sun,
+                        onTap: () {
+                          Navigator.of(ctx).pop();
+                          _confirmRestart();
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            )),
+      ),
+    );
+  }
+
+  Widget _settingSwitchTile({
+    required String title,
+    required String subtitle,
+    required bool value,
+    required ValueChanged<bool> onChanged,
+  }) {
+    return Container(
+      margin: EdgeInsets.only(bottom: 7.h),
+      padding: EdgeInsets.symmetric(horizontal: 12.w, vertical: 8.h),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14.r),
+        border: WqTheme.border(),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  title,
+                  style: TextStyle(
+                    fontSize: 13.sp,
+                    fontWeight: FontWeight.w900,
+                    color: WqTheme.ink,
+                  ),
+                ),
+                SizedBox(height: 2.h),
+                Text(
+                  subtitle,
+                  style: TextStyle(
+                    fontSize: 10.5.sp,
+                    fontWeight: FontWeight.w600,
+                    color: WqTheme.inkSoft,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Switch.adaptive(
+            value: value,
+            activeTrackColor: WqTheme.green,
+            onChanged: onChanged,
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 长按提示条弹出完整文字内容（避免长提示被双行省略号截断看不清）
+  void _showFullTipDialog() {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: WqTheme.cream,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: const BorderSide(color: WqTheme.ink, width: 2),
+        ),
+        title: Row(
+          children: [
+            WqPanda(mood: _mood, size: 32),
+            const SizedBox(width: 8),
+            const Text(
+              '棋棋小贴士',
+              style: TextStyle(
+                fontWeight: FontWeight.w900,
+                color: WqTheme.ink,
+              ),
+            ),
+          ],
+        ),
+        content: Text(
+          _bubbleText,
+          style: const TextStyle(
+            fontSize: 14,
+            height: 1.5,
+            fontWeight: FontWeight.w700,
+            color: WqTheme.ink,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              Navigator.of(ctx).pop();
+              _svc.speak(_bubbleText);
+            },
+            child: const Text('🔊 朗读一遍',
+                style: TextStyle(fontWeight: FontWeight.w900)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('知道啦',
+                style: TextStyle(fontWeight: FontWeight.w900)),
+          ),
+        ],
       ),
     );
   }
@@ -2278,19 +3218,19 @@ class _WeiqiPlayPageState extends State<WeiqiPlayPage> {
       child: GestureDetector(
         onTap: onTap,
         child: Container(
-          padding: EdgeInsets.symmetric(vertical: 6.5.h, horizontal: 2.w),
+          padding: EdgeInsets.symmetric(vertical: 5.5.h, horizontal: 2.w),
           decoration: BoxDecoration(
             color: color,
             borderRadius: BorderRadius.circular(14.r),
             border: WqTheme.border(),
-            boxShadow: WqTheme.paperShadow(h: 8.0),
+            boxShadow: WqTheme.paperShadow(h: 6.0),
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
                 emoji,
-                style: TextStyle(fontSize: 15.sp),
+                style: TextStyle(fontSize: 14.sp),
               ),
               Text(
                 label,
@@ -2307,7 +3247,7 @@ class _WeiqiPlayPageState extends State<WeiqiPlayPage> {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  fontSize: 9.sp,
+                  fontSize: 8.5.sp,
                   fontWeight: FontWeight.w700,
                   color: WqTheme.inkSoft,
                 ),

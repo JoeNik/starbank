@@ -85,5 +85,55 @@ void main() {
       expect(mv, isNotNull);
       expect(sw.elapsedMilliseconds, lessThan(1500));
     });
+
+    test('随便乱下对局：大师级能快速集中紧气提子终结战斗，且显著快于启蒙级', () {
+      int movesToWin(double aiSkill, int seed) {
+        final g = WqGame(n: 9);
+        final rnd = Random(seed);
+        var turn = 1;
+        for (var step = 1; step <= 80; step++) {
+          if (turn == 1) {
+            // 模拟人类完全不懂棋理地随机乱点合法空位
+            final empties = <int>[
+              for (var i = 0; i < 81; i++)
+                if (g.s[i] == 0 && g.simCap(i, 1) != null) i,
+            ];
+            if (empties.isEmpty) {
+              g.pass(1);
+            } else {
+              g.tryPlay(empties[rnd.nextInt(empties.length)], 1);
+            }
+          } else {
+            final pt = WqAi.pickMove(
+              g,
+              2,
+              aiSkill,
+              rnd: rnd,
+              mode: WqRuleMode.capture,
+            );
+            if (pt == null) {
+              g.pass(2);
+            } else {
+              g.tryPlay(pt, 2);
+            }
+          }
+          if (g.capWhite >= 3) return step;
+          turn = 3 - turn;
+        }
+        return 999;
+      }
+
+      var masterTotalMoves = 0;
+      var beginnerTotalMoves = 0;
+      for (var s = 0; s < 5; s++) {
+        masterTotalMoves += movesToWin(wqAiLevels[4].skill, 200 + s);
+        beginnerTotalMoves += movesToWin(wqAiLevels[0].skill, 200 + s);
+      }
+      final masterAvg = masterTotalMoves / 5.0;
+      final beginnerAvg = beginnerTotalMoves / 5.0;
+      // 大师面对乱下棋手应迅速收割（平均 <= 22 总步数即提足3子完胜），且明显快于启蒙档
+      expect(masterAvg, lessThanOrEqualTo(22.0));
+      expect(masterAvg, lessThan(beginnerAvg));
+    });
   });
 }

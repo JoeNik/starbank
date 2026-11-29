@@ -564,19 +564,18 @@ class WqAi {
                 ? 3
                 : (skill >= 0.50 ? 2 : 1)));
 
-    // 漏招概率仅限低档位存在：高级极低(2%)，大师 0%
+    // 漏招概率仅限中低档位存在：高级/大师 0 漏招，真实区分开萌新到段位实力
     final double pMiss = switch (tier) {
-      1 => 0.42,
-      2 => 0.16,
+      1 => 0.48,
+      2 => 0.20,
       3 => 0.05,
-      4 => 0.01,
       _ => 0.0,
     };
     final double noiseAmp = switch (tier) {
-      1 => 14.0,
-      2 => 6.0,
-      3 => 2.6,
-      4 => 0.8,
+      1 => 16.0,
+      2 => 7.5,
+      3 => 2.4,
+      4 => 0.5,
       _ => 0.0,
     };
 
@@ -597,15 +596,35 @@ class WqAi {
       }
     }
 
-    // 预先记录对方处于 1 口气的棋块，用于反提/倒扑判定
+    // 预先记录对方所有棋块的气数与锁定「气最少、最脆弱的优先猎物」（让吃子/围杀聚焦收割、绝不东一榔头西一棒）
     final oppAtariGroups = <List<int>>[];
+    final oppBeforeLibCount = <int, int>{}; // 每个敌子索引 -> 落子前所在棋块的气数
+    var minPreyScore = double.infinity;
+    var focusPreyLibs = <int>{};
     final visitedOpp = <int>{};
     for (var idx = 0; idx < n * n; idx++) {
       if (s[idx] == opp && !visitedOpp.contains(idx)) {
         final grp = g.groupAt(idx);
         visitedOpp.addAll(grp);
-        if (g.libsOf(grp).length == 1) {
+        final libs = g.libsOf(grp);
+        for (final pt in grp) {
+          oppBeforeLibCount[pt] = libs.length;
+        }
+        if (libs.length == 1) {
           oppAtariGroups.add(grp);
+        }
+        // 在可猎杀气数范围(<=4)内寻找「最少气+偏角边」优先猎杀棋块
+        if (libs.length <= 4) {
+          final rep = grp.first;
+          final edgeDist = min(
+            min(g.xOf(rep), n - 1 - g.xOf(rep)),
+            min(g.yOf(rep), n - 1 - g.yOf(rep)),
+          );
+          final preyScore = libs.length * 10.0 + edgeDist * 0.8 - grp.length * 1.5;
+          if (preyScore < minPreyScore) {
+            minPreyScore = preyScore;
+            focusPreyLibs = libs.toSet();
+          }
         }
       }
     }
@@ -661,7 +680,7 @@ class WqAi {
         }
       }
 
-      // ---------------- 3) 打吃、双打吃、多步递归征子链追踪 ----------------
+      // ---------------- 3) 打吃、双打吃、连续紧气追杀与多步递归征子 ----------------
       double atariGain = 0;
       if (tier >= 2) {
         var atariGroupCount = 0;
@@ -673,32 +692,66 @@ class WqAi {
           if (!checkedOppGroups.add(rep)) continue;
 
           final oppLibs = g.libsOn(r.s, gg);
+          final beforeLibs = oppBeforeLibCount[nb] ?? 4;
           if (oppLibs.length == 1) {
             atariGroupCount++;
-            var gain = tier == 2 ? 32.0 + gg.length * 8.0 : 48.0 + gg.length * 15.0;
+            var gain =
+                tier == 2 ? 34.0 + gg.length * 8.0 : 54.0 + gg.length * 18.0;
             if (tier >= 4) {
               // 高级/大师：启用多步递归征子追踪，确认对方是否彻底逃不出！
               if (_canLadderKill(g, r.s, gg.first, opp, depth: 0, maxDepth: 12)) {
-                gain += 72.0 + gg.length * 20.0;
+                gain += 92.0 + gg.length * 24.0;
               } else {
                 final escPt = oppLibs.first;
                 final oppEscLibs = _simBoardLibsAfterMove(g, r.s, escPt, opp);
-                if (oppEscLibs == 2) gain += 22.0;
+                if (oppEscLibs <= 2) gain += 28.0;
               }
             } else if (tier == 3) {
               // 中级：只算 1 步对手逃跑是否气紧
-              final oppEscLibs = _simBoardLibsAfterMove(g, r.s, oppLibs.first, opp);
-              if (oppEscLibs <= 1) gain += 38.0;
+              final oppEscLibs =
+                  _simBoardLibsAfterMove(g, r.s, oppLibs.first, opp);
+              if (oppEscLibs <= 1) gain += 42.0;
             }
             atariGain = max(atariGain, gain);
-          } else if (tier >= 4 && oppLibs.length == 2) {
-            // 高级/大师：紧气杀棋与对杀威胁
-            atariGain = max(atariGain, 20.0 + gg.length * 6.0);
+          } else if (tier >= 3 && oppLibs.length == 2 && r.myLibs >= 2) {
+            // 将 3~4 气敌块紧压成 2 口气危险区：吃子棋核心收割手段
+            var pressGain = (tier >= 4 ? 42.0 : 24.0) + gg.length * 9.0;
+            if (tier >= 4 && beforeLibs >= 3 && r.myLibs >= 3) {
+              // 试探对方就算找最肥的气点逃生后，我方能否在下一手继续将之征死/压回 1 口气
+              var canEscapeCleanly = false;
+              for (final escPt in oppLibs) {
+                final afterOpp = _playOnTempBoard(g, r.s, escPt, opp);
+                if (afterOpp == null) continue;
+                final newLibs = g.libsOn(afterOpp, g.groupOn(afterOpp, gg.first));
+                if (newLibs.length >= 3) {
+                  canEscapeCleanly = true;
+                  break;
+                }
+              }
+              if (!canEscapeCleanly) {
+                pressGain += 58.0 + gg.length * 10.0; // 退无可退的必死紧气圈！
+              }
+            }
+            atariGain = max(atariGain, pressGain);
+          } else if (tier >= 4 &&
+              oppLibs.length == 3 &&
+              beforeLibs >= 4 &&
+              r.myLibs >= 3) {
+            // 对随便落在空处的 4 气孤子发起第一手贴身紧气压缩（避免跑去无意义远角）
+            final isCaptureFocus = mode == WqRuleMode.capture;
+            atariGain = max(
+              atariGain,
+              (isCaptureFocus ? 30.0 : 18.0) + gg.length * 4.0,
+            );
           }
+        }
+        // 若正瞄准己方选定的同一优先猎物连续追杀，再加聚焦权重（速战速决不换目标）
+        if (tier >= 4 && focusPreyLibs.contains(i) && r.myLibs >= 2) {
+          atariGain += mode == WqRuleMode.capture ? 24.0 : 12.0;
         }
         // 双打吃手筋仅从 Lv3 起逐步识别，Lv4/5 全额高权重
         if (tier >= 3 && atariGroupCount >= 2) {
-          atariGain += (tier >= 4 ? 105.0 : 62.0);
+          atariGain += (tier >= 4 ? 115.0 : 65.0);
         }
         sc += atariGain;
       }
@@ -793,10 +846,10 @@ class WqAi {
     if (scored.isEmpty) return null;
     scored.sort((a, b) => b.sc.compareTo(a.sc));
 
-    // ---------------- 8) 真 2-Ply Alpha-Beta 极小极大盘面搜索 ----------------
-    // Lv4 对 Top-5，Lv5 大师对 Top-10 执行对手真实最佳应手模拟 + 盘面净值评估
+    // ---------------- 8) 真双向 2-Ply 极小极大搜索（防反击 + 算绝杀） ----------------
+    // Lv4 对 Top-6，Lv5 大师对 Top-12 执行对手最佳反击模拟与追杀成功率验算
     if (tier >= 4 && scored.length > 1) {
-      final topCount = min(tier == 5 ? 10 : 5, scored.length);
+      final topCount = min(tier == 5 ? 12 : 6, scored.length);
       for (var k = 0; k < topCount; k++) {
         final cand = scored[k];
         final minimaxAdj = _evaluateTwoPlyMinimax(
@@ -806,17 +859,17 @@ class WqAi {
           color,
           opp,
           mode,
-          oppReplyLimit: tier == 5 ? 8 : 4,
+          oppReplyLimit: tier == 5 ? 10 : 5,
         );
         cand.sc += minimaxAdj;
       }
       scored.sort((a, b) => b.sc.compareTo(a.sc));
     }
 
-    // 标准围地模式下：盘面进入终局收官且最佳着法已经无法产生正目/正气价值时虚手 Pass
+    // 标准围地模式下：盘面过半且无正收益、或已大幅收官压制时果断虚手 Pass
     if (mode == WqRuleMode.territory &&
-        stoneCnt > n * n * 0.50 &&
-        scored.first.sc < (tier >= 4 ? 8.5 : 11.0)) {
+        stoneCnt > n * n * 0.44 &&
+        scored.first.sc < (tier >= 4 ? 10.5 : 12.0)) {
       return null;
     }
 
@@ -1062,8 +1115,9 @@ class WqAi {
     return score;
   }
 
-  /// 真 2-Ply Alpha-Beta 极小极大盘面评估：
-  /// 我方走出 [sim] 后，筛选出对手 [opp] 最有威胁的 Top-N 反击落点并模拟，返回最坏情况下的局面加权净差
+  /// 真双向 2-Ply 极小极大搜索：
+  /// 1) 评估对手所有最强反击点对我方的最大破坏值（防反杀/丢失大块）
+  /// 2) 评估我方形成 `1~2` 气威胁后，即使对手全力防守仍无法逃脱的必杀战果（正向杀棋加分）
   static double _evaluateTwoPlyMinimax(
     WqGame g,
     WqSimCap sim,
@@ -1076,8 +1130,9 @@ class WqAi {
     final board = sim.s;
     final n = g.n;
     final candidateReplies = <int>{};
+    final oppPressuredSeeds = <int>[]; // 我方当前刚压迫到 <=2 口气的敌块代表点
 
-    // 1. 优先收集全局高危回应点：己方所有 <=2 气棋块的气点、对方被打吃棋块逃跑点
+    // 1. 优先收集全局高危回应点与受压迫敌块
     final visited = <int>{};
     for (var idx = 0; idx < n * n; idx++) {
       final c = board[idx];
@@ -1087,6 +1142,7 @@ class WqAi {
       final libs = g.libsOn(board, grp);
       if (libs.length <= 2) {
         candidateReplies.addAll(libs);
+        if (c == opp) oppPressuredSeeds.add(grp.first);
       }
     }
     // 2. 补充我方刚落子周围 3x3 的局部应对反击点（防局部反打/断吃）
@@ -1103,8 +1159,9 @@ class WqAi {
 
     if (candidateReplies.isEmpty) return 0.0;
 
-    // 3. 计算对手各个反击点对我方的最大破坏值（对手得分越高，我方净收益越低）
+    // 3. 模拟对手各个强回应点：同时计算我方最坏受挫（worstThreat）与必杀保底收益（minGuaranteedKill）
     double worstThreat = 0.0;
+    double bestKillThreat = oppPressuredSeeds.isEmpty ? 0.0 : 120.0;
     var checked = 0;
     for (final rPt in candidateReplies) {
       if (board[rPt] != 0) continue;
@@ -1112,13 +1169,12 @@ class WqAi {
       if (oppNext == null) continue;
       checked++;
 
-      // 计算对手这手棋提了我方多少子（从 board -> oppNext 消失的己方子）
+      // 计算对手这手棋提了我方多少子
       var myLost = 0;
       for (var k = 0; k < n * n; k++) {
         if (board[k] == myColor && oppNext[k] == 0) myLost++;
       }
 
-      // 评估对手走完后我方盘面上仍有几块棋陷入 1 气危局
       double afterThreat = myLost * 52.0;
       final seenMine = <int>{};
       for (var k = 0; k < n * n; k++) {
@@ -1131,16 +1187,32 @@ class WqAi {
           }
         }
       }
-      // 围地模式下叠加对手抢占局部势力/领地的影响
       if (mode == WqRuleMode.territory) {
         afterThreat += _quickStoneTerritoryBias(g, oppNext, rPt, opp);
       }
-
       if (afterThreat > worstThreat) worstThreat = afterThreat;
-      if (checked >= oppReplyLimit * 2 && worstThreat > 80.0) break;
+
+      // 评估即便对手走此最佳防守/反打点，受压敌块是否仍陷入必死（只剩 1 气可直接提走）
+      if (bestKillThreat > 0.0) {
+        var maxKillInThisReply = 0.0;
+        for (final seed in oppPressuredSeeds) {
+          if (oppNext[seed] != opp) continue;
+          final oGrp = g.groupOn(oppNext, seed);
+          final oLibs = g.libsOn(oppNext, oGrp);
+          if (oLibs.length == 1) {
+            maxKillInThisReply =
+                max(maxKillInThisReply, 32.0 * oGrp.length + 34.0);
+          }
+        }
+        bestKillThreat = min(bestKillThreat, maxKillInThisReply);
+      }
+
+      if (checked >= oppReplyLimit * 2 && worstThreat > 80.0 && bestKillThreat == 0.0) {
+        break;
+      }
     }
 
-    return -worstThreat * 0.72;
+    return bestKillThreat - worstThreat * 0.72;
   }
 
   /// 快速估算局部一子对周围空点的领地倾向

@@ -599,19 +599,13 @@ class _WeiqiPuzzlePageState extends State<WeiqiPuzzlePage> {
               ),
             ),
 
-            // 棋棋读题卡片（恒定高度槽位：无论未解/已解/长短提示语，高度 100% 锁定，棋盘不跳动）
-            Flexible(
-              child: Padding(
-                padding: EdgeInsets.symmetric(horizontal: 14.w),
-                child: LayoutBuilder(builder: (context, constraints) {
-                  final cardH = constraints.hasBoundedHeight
-                      ? (constraints.maxHeight < 76.0
-                          ? constraints.maxHeight
-                          : 76.0)
-                      : 76.0;
-                  return SizedBox(
-                    height: cardH,
-                    child: WqCard(
+            // 棋棋读题卡片（固定高度槽位：不用 Flexible 以免平分棋盘空间；极矮屏自动微缩高度）
+            Padding(
+              padding: EdgeInsets.symmetric(horizontal: 12.w),
+              child: SizedBox(
+                height:
+                    MediaQuery.sizeOf(context).height < 520 ? 58.0 : 74.0,
+                child: WqCard(
                       padding:
                           EdgeInsets.symmetric(horizontal: 10.w, vertical: 6.h),
                       child: Row(
@@ -695,21 +689,20 @@ class _WeiqiPuzzlePageState extends State<WeiqiPuzzlePage> {
                         ],
                       ),
                     ),
-                  );
-                }),
-              ),
+                  ),
             ),
             SizedBox(height: 4.h),
 
-            // 棋盘（收紧左右留白至 4.w，增大棋盘操作面积）
+            // 棋盘（贴边直出，最大化格子与可操作面积）
             Expanded(
               child: Padding(
-                padding: EdgeInsets.fromLTRB(4.w, 2.h, 4.w, 4.h),
+                padding: EdgeInsets.symmetric(vertical: 2.h),
                 child: Obx(() => WeiqiBoardView(
                       controller: _boardCtrl,
                       stones: _game.s,
                       lastMove: _game.last,
                       showCoords: _svc.showCoords.value,
+                      edgeToEdge: true,
                       blinkPoints: _blink,
                       glowCenter: _glowCenter,
                       glowRadius: 26,

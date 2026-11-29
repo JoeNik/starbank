@@ -436,34 +436,34 @@ class _WeiqiCoursePageState extends State<WeiqiCoursePage> {
                 }),
               ),
             ),
-            // 棋棋的话（恒定高度槽位：无论提示语从长变短或从短变长，棋盘位置与尺寸 100% 锁定不跳动）
-            Flexible(
-              child: Padding(
-                padding: EdgeInsets.symmetric(horizontal: 16.w),
-                child: WqBubble(
-                  text: _extraBubble.isEmpty ? st.bubble : _extraBubble,
-                  speaking: true,
-                  mood: _quizDone ? WqPandaMood.cheer : WqPandaMood.happy,
-                  maxLines: 3,
-                  fixedHeight: 86.0,
-                  tail: true,
-                  onReplay: () {
-                    WqSfx.pop();
-                    _svc.speak(_extraBubble.isEmpty ? st.bubble : _extraBubble);
-                  },
-                ),
+            // 棋棋的话（固定高度槽位：不用 Flexible 以免在 RenderFlex 中平分棋盘空间；极矮屏自动略微缩高防溢出）
+            Padding(
+              padding: EdgeInsets.symmetric(horizontal: 12.w),
+              child: WqBubble(
+                text: _extraBubble.isEmpty ? st.bubble : _extraBubble,
+                speaking: true,
+                mood: _quizDone ? WqPandaMood.cheer : WqPandaMood.happy,
+                maxLines: 3,
+                fixedHeight:
+                    MediaQuery.sizeOf(context).height < 520 ? 64.0 : 84.0,
+                tail: true,
+                onReplay: () {
+                  WqSfx.pop();
+                  _svc.speak(_extraBubble.isEmpty ? st.bubble : _extraBubble);
+                },
               ),
             ),
-            SizedBox(height: 8.h),
-            // 棋盘（收紧左右留白至 4.w，增大棋盘面积）
+            SizedBox(height: 6.h),
+            // 棋盘（贴边直出，最大化格子面积）
             Expanded(
               child: Padding(
-                padding: EdgeInsets.fromLTRB(4.w, 0, 4.w, 8.h),
+                padding: EdgeInsets.only(bottom: 4.h),
                 child: Obx(() => WeiqiBoardView(
                       controller: boardCtrl,
                       stones: _game.s,
                       lastMove: _game.last,
                       showCoords: _svc.showCoords.value,
+                      edgeToEdge: true,
                       breathePoints: {
                         ...st.breathe,
                         if (st.findQuiz != null) ..._found,

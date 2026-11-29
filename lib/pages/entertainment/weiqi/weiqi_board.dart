@@ -55,6 +55,12 @@ class WeiqiBoardView extends StatefulWidget {
   final int? previewPoint;
   final int previewColor;
 
+  /// 是否在棋盘上方显示紧凑黑/白提子数条（对局页自带双方战况卡片时可关闭，释放全部高度给棋盘）
+  final bool showCaptureBar;
+
+  /// 是否启用全幅贴边直出模式（对局页开启，取消左右厚边与圆角浪费，最大化每一格尺寸）
+  final bool edgeToEdge;
+
   const WeiqiBoardView({
     super.key,
     this.n = 9,
@@ -78,6 +84,8 @@ class WeiqiBoardView extends StatefulWidget {
     this.deadStones = const {},
     this.previewPoint,
     this.previewColor = 1,
+    this.showCaptureBar = true,
+    this.edgeToEdge = false,
   });
 
   @override
@@ -86,7 +94,12 @@ class WeiqiBoardView extends StatefulWidget {
 
 class _WeiqiBoardViewState extends State<WeiqiBoardView>
     with TickerProviderStateMixin {
-  static const double _pad = 5.4; // 棋盘边缘紧凑留白百分比（释放更多棋盘格子宽度）
+  /// 按路数与是否显示坐标动态收窄棋盘四周留白，让 13/19 路大棋盘每一格面积最大化
+  double get _pad {
+    if (widget.n >= 19) return widget.showCoords ? 4.0 : 2.8;
+    if (widget.n >= 13) return widget.showCoords ? 4.5 : 3.5;
+    return widget.showCoords ? 5.6 : 5.0;
+  }
   late final AnimationController _pulse; // 呼吸/闪烁共用脉冲
   late final AnimationController _pop; // 落子弹跳（最后一手）
   final List<_FlyStone> _flies = [];
@@ -94,17 +107,6 @@ class _WeiqiBoardViewState extends State<WeiqiBoardView>
   int? _ghost;
   int _ghostColor = 1;
   int _popPoint = -1;
-
-  /// 大棋盘（13/19路）双指/一键局部放大控制器
-  final TransformationController _zoomCtrl = TransformationController();
-  double _currentScale = 1.0;
-  int _activePointers = 0;
-
-  /// 大棋盘（13/19路）随指高清放大镜状态
-  Offset? _pointerDownPos;
-  Offset? _loupeLocalPos;
-  int? _loupeGridPoint;
-  bool _isDraggingLoupe = false;
 
   @override
   void initState() {
@@ -118,38 +120,8 @@ class _WeiqiBoardViewState extends State<WeiqiBoardView>
       duration: const Duration(milliseconds: 380),
       value: 1,
     );
-    _zoomCtrl.addListener(_onZoomChanged);
     widget.controller?._onFly = _spawnFlies;
     _syncPulseState();
-  }
-
-  void _onZoomChanged() {
-    final s = _zoomCtrl.value.getMaxScaleOnAxis();
-    if ((s - _currentScale).abs() > 0.03) {
-      setState(() => _currentScale = s);
-    }
-  }
-
-  /// 一键在「全局 1.0x」与「局部 1.9x（聚焦最后落子区或天元）」之间切换
-  void _toggleQuickZoom(double boardSize) {
-    if (_currentScale > 1.15) {
-      _zoomCtrl.value = Matrix4.identity();
-      setState(() => _currentScale = 1.0);
-      return;
-    }
-    const targetScale = 1.95;
-    final focusPt = widget.lastMove >= 0
-        ? widget.lastMove
-        : (widget.n * widget.n) ~/ 2;
-    final focus = _pointOffset(focusPt, Size(boardSize, boardSize));
-    final dx = (boardSize / 2 - focus.dx * targetScale)
-        .clamp(-boardSize * (targetScale - 1), 0.0);
-    final dy = (boardSize / 2 - focus.dy * targetScale)
-        .clamp(-boardSize * (targetScale - 1), 0.0);
-    _zoomCtrl.value = Matrix4.identity()
-      ..translateByDouble(dx, dy, 0.0, 1.0)
-      ..scaleByDouble(targetScale, targetScale, 1.0, 1.0);
-    setState(() => _currentScale = targetScale);
   }
 
   /// 性能优化：仅当棋盘存在呼吸气点或闪烁提示点时才启动脉冲动画，静止思考时 0 帧重绘
@@ -187,8 +159,6 @@ class _WeiqiBoardViewState extends State<WeiqiBoardView>
   @override
   void dispose() {
     widget.controller?._onFly = null;
-    _zoomCtrl.removeListener(_onZoomChanged);
-    _zoomCtrl.dispose();
     _ghostTimer?.cancel();
     _pulse.dispose();
     _pop.dispose();
@@ -243,111 +213,48 @@ class _WeiqiBoardViewState extends State<WeiqiBoardView>
     widget.onPointTap!(pt);
   }
 
-  String _coordText(int pt) {
-    const cols = 'ABCDEFGHJKLMNOPQRST';
-    final x = pt % widget.n;
-    final y = pt ~/ widget.n;
-    final col = x < cols.length ? cols[x] : '?';
-    return '$col${widget.n - y}';
-  }
-
   @override
   Widget build(BuildContext context) {
     return LayoutBuilder(builder: (context, outer) {
       final maxW = outer.maxWidth;
       final maxH = outer.maxHeight;
-      // 黑白提子胶囊合并为顶部单行超薄条（仅约 32px），释放 40px 棋盘正方形边长！
+      final barReserve = widget.showCaptureBar ? 32.0 : 0.0;
       final boardSize = maxH.isFinite
-          ? math.min(maxW, math.max(0.0, maxH - 34))
+          ? math.min(maxW, math.max(0.0, maxH - barReserve))
           : maxW;
-      final allowZoom = widget.n >= 13;
-      final isZoomed = _currentScale > 1.15;
 
-      Widget boardSquare = SizedBox(
+      final Widget boardSquare = SizedBox(
         key: const ValueKey('wq-board-square'),
         width: boardSize,
         height: boardSize,
         child: LayoutBuilder(builder: (context, box) {
           final size = Size(box.maxWidth, box.maxWidth);
-          // 未放大且单指按住 13/19 路棋盘时启用随指局部放大镜；双指或已放大视图下直接用精准点击落子
-          final useLoupe =
-              widget.onPointTap != null && allowZoom && !isZoomed;
 
-          return Listener(
-            onPointerDown: (e) {
-              _activePointers++;
-              if (_activePointers >= 2) {
-                setState(() {
-                  _pointerDownPos = null;
-                  _loupeLocalPos = null;
-                  _loupeGridPoint = null;
-                  _isDraggingLoupe = false;
-                });
-                return;
-              }
-              if (!useLoupe) return;
-              final pt = _localToPoint(e.localPosition, size);
-              setState(() {
-                _pointerDownPos = e.localPosition;
-                _loupeLocalPos = e.localPosition;
-                _loupeGridPoint = pt;
-                _isDraggingLoupe = false;
-              });
-            },
-            onPointerMove: (e) {
-              if (!useLoupe || _activePointers >= 2) return;
-              final moved = _pointerDownPos != null &&
-                  (e.localPosition - _pointerDownPos!).distance > 6.0;
-              final pt = _localToPoint(e.localPosition, size);
-              setState(() {
-                _loupeLocalPos = e.localPosition;
-                _loupeGridPoint = pt;
-                if (moved) _isDraggingLoupe = true;
-              });
-            },
-            onPointerUp: (e) {
-              _activePointers = math.max(0, _activePointers - 1);
-              if (!useLoupe) return;
-              final wasDrag = _isDraggingLoupe;
-              final targetPt = _loupeGridPoint;
-              setState(() {
-                _pointerDownPos = null;
-                _loupeLocalPos = null;
-                _loupeGridPoint = null;
-                _isDraggingLoupe = false;
-              });
-              // 如果是拖动放大镜瞄准后松手，直接触发落子/选点回调
-              if (wasDrag && targetPt != null) {
-                widget.onPointTap?.call(targetPt);
-              }
-            },
-            onPointerCancel: (_) {
-              _activePointers = math.max(0, _activePointers - 1);
-              if (!useLoupe) return;
-              setState(() {
-                _pointerDownPos = null;
-                _loupeLocalPos = null;
-                _loupeGridPoint = null;
-                _isDraggingLoupe = false;
-              });
-            },
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTapUp: widget.onPointTap == null
-                  ? null
-                  : (d) => _handleTap(d.localPosition, size),
-              child: Stack(
+          return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapUp: widget.onPointTap == null
+                ? null
+                : (d) => _handleTap(d.localPosition, size),
+            child: Stack(
                 clipBehavior: Clip.none,
                 children: [
-                  // 中世纪现代棋盘底座（暖棕高度阴影 h=10 + 温润胡桃木边，内部保持护眼榧木色）
+                  // 棋盘底座（对局模式贴边直出无厚框吞宽，练习模式保留立体卡纸质感）
                   RepaintBoundary(
                     child: Container(
                       decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: const Color(0xFF6B4423),
-                          width: 2.0,
-                        ),
+                        borderRadius:
+                            BorderRadius.circular(widget.edgeToEdge ? 0 : 8),
+                        border: widget.edgeToEdge
+                            ? const Border.symmetric(
+                                horizontal: BorderSide(
+                                  color: Color(0xFF6B4423),
+                                  width: 1.5,
+                                ),
+                              )
+                            : Border.all(
+                                color: const Color(0xFF6B4423),
+                                width: 1.4,
+                              ),
                         gradient: const RadialGradient(
                           center: Alignment(-0.6, -0.8),
                           radius: 1.4,
@@ -358,7 +265,9 @@ class _WeiqiBoardViewState extends State<WeiqiBoardView>
                           ],
                           stops: [0, 0.45, 1],
                         ),
-                        boxShadow: WqTheme.paperShadow(h: 10.0),
+                        boxShadow: widget.edgeToEdge
+                            ? null
+                            : WqTheme.paperShadow(h: 6.0),
                       ),
                       child: CustomPaint(
                         size: size,
@@ -382,8 +291,7 @@ class _WeiqiBoardViewState extends State<WeiqiBoardView>
                           moveNumbers: widget.moveNumbers,
                           territoryOwnerMap: widget.territoryOwnerMap,
                           deadStones: widget.deadStones,
-                          previewPoint:
-                              _loupeGridPoint ?? widget.previewPoint,
+                          previewPoint: widget.previewPoint,
                           previewColor: widget.previewColor,
                         ),
                       ),
@@ -400,7 +308,7 @@ class _WeiqiBoardViewState extends State<WeiqiBoardView>
                             f.color == 2
                                 ? size.width * 0.90
                                 : size.width * 0.10,
-                            f.color == 2 ? -8 : -8,
+                            -8,
                           );
                           final pos = Offset.lerp(start, end, t)!;
                           final scale = 1 - 0.68 * t;
@@ -427,37 +335,19 @@ class _WeiqiBoardViewState extends State<WeiqiBoardView>
                         },
                       )),
 
-                  // 🔍 13/19路大棋盘随指高清局部放大镜（未整体放大时单指按住自动浮现）
-                  if (_loupeLocalPos != null && _loupeGridPoint != null)
-                    _buildMagnifierLoupe(size),
                 ],
               ),
-            ),
           );
         }),
       );
 
-      // 13/19 路大棋盘包裹支持双指缩放 + 放大后拖移漫游的 InteractiveViewer
-      if (allowZoom) {
-        boardSquare = ClipRRect(
-          borderRadius: BorderRadius.circular(14),
-          child: InteractiveViewer(
-            transformationController: _zoomCtrl,
-            minScale: 1.0,
-            maxScale: 2.5,
-            // 未放大时禁止单指拖动整个棋盘，保证单指随指放大镜流畅滑行；放大后可自由单指拖动查看各角
-            panEnabled: isZoomed,
-            scaleEnabled: true,
-            boundaryMargin: EdgeInsets.zero,
-            child: boardSquare,
-          ),
-        );
+      if (!widget.showCaptureBar) {
+        return Center(child: boardSquare);
       }
 
       return Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          // 顶部单行极简胶囊栏：左「白方提子」，中「13/19路放大控制」，右「黑方提子」
           SizedBox(
             width: boardSize,
             height: 28,
@@ -472,53 +362,13 @@ class _WeiqiBoardViewState extends State<WeiqiBoardView>
                     _pocketPill(
                       color: 1,
                       count: widget.capByWhite,
-                      label: '白提',
+                      label: '白方提子',
                     ),
-                    if (allowZoom) ...[
-                      const SizedBox(width: 8),
-                      GestureDetector(
-                        onTap: () => _toggleQuickZoom(boardSize),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 9, vertical: 2.5),
-                          decoration: BoxDecoration(
-                            color: isZoomed ? WqTheme.sun : WqTheme.greenSoft,
-                            borderRadius: BorderRadius.circular(999),
-                            border: WqTheme.border(),
-                            boxShadow: WqTheme.paperShadow(h: 3.5),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                isZoomed
-                                    ? Icons.zoom_out_map_rounded
-                                    : Icons.zoom_in_rounded,
-                                size: 13,
-                                color: WqTheme.ink,
-                              ),
-                              const SizedBox(width: 3),
-                              Text(
-                                isZoomed
-                                    ? '还原(${_currentScale.toStringAsFixed(1)}x)'
-                                    : '放大局部',
-                                style: const TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w900,
-                                  color: WqTheme.ink,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                    ] else
-                      const SizedBox(width: 12),
+                    const SizedBox(width: 12),
                     _pocketPill(
                       color: 2,
                       count: widget.capByBlack,
-                      label: '黑提',
+                      label: '黑方提子',
                     ),
                   ],
                 ),
@@ -530,79 +380,6 @@ class _WeiqiBoardViewState extends State<WeiqiBoardView>
         ],
       );
     });
-  }
-
-  /// 构建 13/19 路大棋盘随指 2.3x 高清局部放大镜圆窗
-  Widget _buildMagnifierLoupe(Size boardSize) {
-    const double loupeDiameter = 104.0;
-    final touch = _loupeLocalPos!;
-    final pt = _loupeGridPoint!;
-    final gridOffset = _pointOffset(pt, boardSize);
-
-    // 默认在手指正上方 68px；若靠近棋盘顶部边缘则自动切换到手指下方，绝不遮挡手指与棋盘
-    final showBelow = touch.dy < 86.0;
-    final top = showBelow
-        ? (touch.dy + 26.0).clamp(4.0, boardSize.height - loupeDiameter - 4.0)
-        : (touch.dy - loupeDiameter - 18.0)
-            .clamp(-24.0, boardSize.height - loupeDiameter);
-    final left = (touch.dx - loupeDiameter / 2)
-        .clamp(4.0, boardSize.width - loupeDiameter - 4.0);
-
-    return Positioned(
-      left: left,
-      top: top,
-      child: IgnorePointer(
-        child: Container(
-          width: loupeDiameter,
-          height: loupeDiameter,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            color: WqTheme.boardA,
-            border: Border.all(color: WqTheme.ink, width: 2.5),
-            boxShadow: WqTheme.paperShadow(h: 14.0),
-          ),
-          child: ClipOval(
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                CustomPaint(
-                  painter: _MagnifierPainter(
-                    n: widget.n,
-                    pad: _pad,
-                    stones: widget.stones,
-                    focusPoint: pt,
-                    focusBoardOffset: gridOffset,
-                    fullBoardSize: boardSize.width,
-                    previewColor: widget.previewColor,
-                  ),
-                ),
-                // 顶部坐标胶囊徽标
-                Align(
-                  alignment: Alignment.topCenter,
-                  child: Container(
-                    margin: const EdgeInsets.only(top: 4),
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 7, vertical: 1.5),
-                    decoration: BoxDecoration(
-                      color: WqTheme.ink.withValues(alpha: 0.82),
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: Text(
-                      '🎯 ${_coordText(pt)}',
-                      style: const TextStyle(
-                        fontSize: 9.5,
-                        fontWeight: FontWeight.w900,
-                        color: Colors.white,
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
   }
 
   Widget _pocketPill({
@@ -813,7 +590,7 @@ class _BoardPainter extends CustomPainter {
       fontSize: fontSize,
       fontWeight: FontWeight.w900,
     );
-    final margin = pad / 100 * size.width * 0.42;
+    final margin = pad / 100 * size.width * 0.35;
 
     for (var k = 0; k < n; k++) {
       final pos = (pad + k * _stepFrac() * 100) / 100 * size.width;
@@ -1151,113 +928,4 @@ class _StonePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _StonePainter old) => old.color != color;
-}
-
-/// 13/19 路大棋盘 2.3x 局部放大镜画笔
-class _MagnifierPainter extends CustomPainter {
-  final int n;
-  final double pad;
-  final List<int> stones;
-  final int focusPoint;
-  final Offset focusBoardOffset;
-  final double fullBoardSize;
-  final int previewColor;
-
-  const _MagnifierPainter({
-    required this.n,
-    required this.pad,
-    required this.stones,
-    required this.focusPoint,
-    required this.focusBoardOffset,
-    required this.fullBoardSize,
-    required this.previewColor,
-  });
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    const zoom = 2.3;
-    final center = Offset(size.width / 2, size.height / 2);
-
-    canvas.save();
-    // 将焦点交叉点平移至放大镜正中心并放大 2.3 倍
-    canvas.translate(center.dx, center.dy);
-    canvas.scale(zoom);
-    canvas.translate(-focusBoardOffset.dx, -focusBoardOffset.dy);
-
-    final stepFrac = (100 - pad * 2) / (n - 1) / 100;
-    final stoneScale = 8.0 / (n - 1);
-
-    // 1. 绘制棋盘网格线
-    final linePaint = Paint()
-      ..color = WqTheme.line
-      ..strokeWidth = 1.1;
-    for (var k = 0; k < n; k++) {
-      final v = (pad + k * stepFrac * 100) / 100 * fullBoardSize;
-      canvas.drawLine(
-        Offset(pad / 100 * fullBoardSize, v),
-        Offset((100 - pad) / 100 * fullBoardSize, v),
-        linePaint,
-      );
-      canvas.drawLine(
-        Offset(v, pad / 100 * fullBoardSize),
-        Offset(v, (100 - pad) / 100 * fullBoardSize),
-        linePaint,
-      );
-    }
-
-    // 2. 绘制焦点绿色十字准星
-    final crossPaint = Paint()
-      ..color = WqTheme.green.withValues(alpha: 0.85)
-      ..strokeWidth = 1.4;
-    canvas.drawLine(
-      Offset(0, focusBoardOffset.dy),
-      Offset(fullBoardSize, focusBoardOffset.dy),
-      crossPaint,
-    );
-    canvas.drawLine(
-      Offset(focusBoardOffset.dx, 0),
-      Offset(focusBoardOffset.dx, fullBoardSize),
-      crossPaint,
-    );
-
-    // 3. 绘制周围已落棋子与焦点半透明预览棋子
-    final r = fullBoardSize * 0.047 * stoneScale;
-    for (var i = 0; i < stones.length; i++) {
-      final cVal = stones[i];
-      if (cVal == 0 && i != focusPoint) continue;
-      final px = (pad + (i % n) * stepFrac * 100) / 100 * fullBoardSize;
-      final py = (pad + (i ~/ n) * stepFrac * 100) / 100 * fullBoardSize;
-      if ((px - focusBoardOffset.dx).abs() > fullBoardSize * 0.35 ||
-          (py - focusBoardOffset.dy).abs() > fullBoardSize * 0.35) {
-        continue;
-      }
-      final isPreview = cVal == 0 && i == focusPoint;
-      final stoneColor = isPreview ? previewColor : cVal;
-      final alpha = isPreview ? 0.65 : 1.0;
-      canvas.drawCircle(
-        Offset(px, py),
-        r,
-        Paint()
-          ..color = (stoneColor == 1
-                  ? WqTheme.stoneBlackB
-                  : WqTheme.stoneWhiteA)
-              .withValues(alpha: alpha),
-      );
-      canvas.drawCircle(
-        Offset(px, py),
-        r,
-        Paint()
-          ..color = isPreview ? WqTheme.green : WqTheme.ink
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = isPreview ? 1.5 : 0.7,
-      );
-    }
-
-    canvas.restore();
-  }
-
-  @override
-  bool shouldRepaint(covariant _MagnifierPainter oldDelegate) =>
-      oldDelegate.focusPoint != focusPoint ||
-      oldDelegate.previewColor != previewColor;
 }
