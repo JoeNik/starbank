@@ -998,22 +998,31 @@ class _WeiqiPlayPageState extends State<WeiqiPlayPage> {
 
   // ================= AI（棋棋） =================
 
-  int? _openingMove() {
-    if (_game.stoneCount() > 3) return null;
+  int? _openingMove(double skill) {
+    // 低级 AI 不享受定式星位开局保护，直接进入按棋力模型决策；中级及以上前 3 手优先正统空角
+    if (skill < 0.72 || _game.stoneCount() > 3) return null;
     final n = _game.n;
     final edge = n >= 13 ? 3 : 2;
     final mid = n ~/ 2;
+    // 大师/高级优先抢空角星位与小目；中级则兼顾星位与天元
     final openings = n >= 13
         ? <int>[
-            for (final y in [edge, mid, n - 1 - edge])
-              for (final x in [edge, mid, n - 1 - edge]) y * n + x,
+            edge * n + (n - 1 - edge),
+            (n - 1 - edge) * n + edge,
+            edge * n + edge,
+            (n - 1 - edge) * n + (n - 1 - edge),
+            if (skill >= 0.86) ...[
+              (edge - 1) * n + (n - 1 - edge),
+              (n - 1 - edge) * n + (edge - 1),
+            ],
+            if (skill < 0.86) mid * n + mid,
           ]
         : <int>[
             edge * n + edge,
             edge * n + (n - 1 - edge),
             (n - 1 - edge) * n + edge,
             (n - 1 - edge) * n + (n - 1 - edge),
-            mid * n + mid,
+            if (_ruleMode == WqRuleMode.capture || skill < 0.86) mid * n + mid,
           ];
     final candidates =
         openings.where((pt) => _game.s[pt] == 0).toList()..shuffle();
@@ -1053,7 +1062,7 @@ class _WeiqiPlayPageState extends State<WeiqiPlayPage> {
                 _isTerritory &&
                 _game.stoneCount() > _game.n * _game.n * 0.42)
             ? null
-            : (_openingMove() ??
+            : (_openingMove(level.skill) ??
                 WqAi.pickMove(
                   _game,
                   2,
@@ -1876,69 +1885,70 @@ class _WeiqiPlayPageState extends State<WeiqiPlayPage> {
                 ),
               ),
 
-              // 棋棋对话气泡区（恒定高度槽位：无论提示语长短变化，高度 100% 锁定，棋盘不跳动）
+              // 棋棋对话气泡区（恒定紧凑高度槽位：常规屏幕锁定 74px 释放更大棋盘，矮屏时弹性防溢出）
               Flexible(
+                fit: FlexFit.loose,
                 child: Padding(
-                  padding: EdgeInsets.fromLTRB(12.w, 6.h, 12.w, 0),
+                  padding: EdgeInsets.fromLTRB(10.w, 4.h, 10.w, 0),
                   child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 84),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            WqPanda(mood: _mood, size: 48),
-                            if (_isAi)
-                              Container(
-                                margin: const EdgeInsets.only(top: 2),
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 6, vertical: 1.5),
-                                decoration: BoxDecoration(
-                                  color: WqTheme.sun,
-                                  borderRadius: BorderRadius.circular(999),
-                                  border: WqTheme.border(),
-                                ),
-                                child: Obx(() {
-                                  final lv = wqAiLevels[_svc.aiLevelIndex.value
-                                      .clamp(0, wqAiLevels.length - 1)];
-                                  return Text(
-                                    lv.persona,
-                                    style: const TextStyle(
-                                      fontSize: 8.5,
-                                      fontWeight: FontWeight.w900,
-                                      color: WqTheme.ink,
-                                    ),
-                                  );
-                                }),
+                    constraints: const BoxConstraints(maxHeight: 74),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          WqPanda(mood: _mood, size: 42),
+                          if (_isAi)
+                            Container(
+                              margin: const EdgeInsets.only(top: 2),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 5, vertical: 1),
+                              decoration: BoxDecoration(
+                                color: WqTheme.sun,
+                                borderRadius: BorderRadius.circular(999),
+                                border: WqTheme.border(),
                               ),
-                          ],
+                              child: Obx(() {
+                                final lv = wqAiLevels[_svc.aiLevelIndex.value
+                                    .clamp(0, wqAiLevels.length - 1)];
+                                return Text(
+                                  lv.persona,
+                                  style: const TextStyle(
+                                    fontSize: 8.0,
+                                    fontWeight: FontWeight.w900,
+                                    color: WqTheme.ink,
+                                  ),
+                                );
+                              }),
+                            ),
+                        ],
+                      ),
+                      SizedBox(width: 6.w),
+                      Expanded(
+                        child: WqBubble(
+                          text: _bubbleText,
+                          speaking: true,
+                          mood: _mood,
+                          maxLines: 3,
+                          fixedHeight: 72.0,
+                          tail: true,
+                          onReplay: () {
+                            WqSfx.pop();
+                            _svc.speak(_bubbleText);
+                          },
                         ),
-                        SizedBox(width: 8.w),
-                        Expanded(
-                          child: WqBubble(
-                            text: _bubbleText,
-                            speaking: true,
-                            mood: _mood,
-                            maxLines: 3,
-                            fixedHeight: 82.0,
-                            tail: true,
-                            onReplay: () {
-                              WqSfx.pop();
-                              _svc.speak(_bubbleText);
-                            },
-                          ),
-                        ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 ),
               ),
+              ),
 
-              // 棋盘主体（十字准星确认条改为 Stack 底部悬浮，绝不挤压棋盘高度导致跳动）
+              // 棋盘主体（Edge-to-Edge 沉浸宽屏边距 4.w，十字准星确认条悬浮覆盖绝不挤压棋盘）
               Expanded(
                 child: Padding(
-                  padding: EdgeInsets.fromLTRB(12.w, 4.h, 12.w, 4.h),
+                  padding: EdgeInsets.fromLTRB(4.w, 2.h, 4.w, 2.h),
                   child: Stack(
                     alignment: Alignment.center,
                     children: [

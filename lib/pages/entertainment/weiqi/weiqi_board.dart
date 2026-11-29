@@ -86,7 +86,7 @@ class WeiqiBoardView extends StatefulWidget {
 
 class _WeiqiBoardViewState extends State<WeiqiBoardView>
     with TickerProviderStateMixin {
-  static const double _pad = 6.2; // 棋盘边缘留白百分比（与测试点击映射一致）
+  static const double _pad = 5.4; // 棋盘边缘紧凑留白百分比（释放更多棋盘格子宽度）
   late final AnimationController _pulse; // 呼吸/闪烁共用脉冲
   late final AnimationController _pop; // 落子弹跳（最后一手）
   final List<_FlyStone> _flies = [];
@@ -94,6 +94,11 @@ class _WeiqiBoardViewState extends State<WeiqiBoardView>
   int? _ghost;
   int _ghostColor = 1;
   int _popPoint = -1;
+
+  /// 大棋盘（13/19路）双指/一键局部放大控制器
+  final TransformationController _zoomCtrl = TransformationController();
+  double _currentScale = 1.0;
+  int _activePointers = 0;
 
   /// 大棋盘（13/19路）随指高清放大镜状态
   Offset? _pointerDownPos;
@@ -113,8 +118,38 @@ class _WeiqiBoardViewState extends State<WeiqiBoardView>
       duration: const Duration(milliseconds: 380),
       value: 1,
     );
+    _zoomCtrl.addListener(_onZoomChanged);
     widget.controller?._onFly = _spawnFlies;
     _syncPulseState();
+  }
+
+  void _onZoomChanged() {
+    final s = _zoomCtrl.value.getMaxScaleOnAxis();
+    if ((s - _currentScale).abs() > 0.03) {
+      setState(() => _currentScale = s);
+    }
+  }
+
+  /// 一键在「全局 1.0x」与「局部 1.9x（聚焦最后落子区或天元）」之间切换
+  void _toggleQuickZoom(double boardSize) {
+    if (_currentScale > 1.15) {
+      _zoomCtrl.value = Matrix4.identity();
+      setState(() => _currentScale = 1.0);
+      return;
+    }
+    const targetScale = 1.95;
+    final focusPt = widget.lastMove >= 0
+        ? widget.lastMove
+        : (widget.n * widget.n) ~/ 2;
+    final focus = _pointOffset(focusPt, Size(boardSize, boardSize));
+    final dx = (boardSize / 2 - focus.dx * targetScale)
+        .clamp(-boardSize * (targetScale - 1), 0.0);
+    final dy = (boardSize / 2 - focus.dy * targetScale)
+        .clamp(-boardSize * (targetScale - 1), 0.0);
+    _zoomCtrl.value = Matrix4.identity()
+      ..translateByDouble(dx, dy, 0.0, 1.0)
+      ..scaleByDouble(targetScale, targetScale, 1.0, 1.0);
+    setState(() => _currentScale = targetScale);
   }
 
   /// 性能优化：仅当棋盘存在呼吸气点或闪烁提示点时才启动脉冲动画，静止思考时 0 帧重绘
@@ -152,6 +187,8 @@ class _WeiqiBoardViewState extends State<WeiqiBoardView>
   @override
   void dispose() {
     widget.controller?._onFly = null;
+    _zoomCtrl.removeListener(_onZoomChanged);
+    _zoomCtrl.dispose();
     _ghostTimer?.cancel();
     _pulse.dispose();
     _pop.dispose();
@@ -219,194 +256,277 @@ class _WeiqiBoardViewState extends State<WeiqiBoardView>
     return LayoutBuilder(builder: (context, outer) {
       final maxW = outer.maxWidth;
       final maxH = outer.maxHeight;
+      // 黑白提子胶囊合并为顶部单行超薄条（仅约 32px），释放 40px 棋盘正方形边长！
       final boardSize = maxH.isFinite
-          ? math.min(maxW, math.max(0.0, maxH - 72))
+          ? math.min(maxW, math.max(0.0, maxH - 34))
           : maxW;
-      return Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const SizedBox(height: 2),
-          Align(
-            alignment: Alignment.centerRight,
-            child: _pocketPill(
-              color: 2,
-              count: widget.capByBlack,
-              label: '黑方提子',
-            ),
-          ),
-          const SizedBox(height: 4),
-          SizedBox(
-            key: const ValueKey('wq-board-square'),
-            width: boardSize,
-            height: boardSize,
-            child: LayoutBuilder(builder: (context, box) {
-              final size = Size(box.maxWidth, box.maxWidth);
-              return Listener(
-                onPointerDown: widget.onPointTap == null || widget.n < 13
-                    ? null
-                    : (e) {
-                        final pt = _localToPoint(e.localPosition, size);
-                        setState(() {
-                          _pointerDownPos = e.localPosition;
-                          _loupeLocalPos = e.localPosition;
-                          _loupeGridPoint = pt;
-                          _isDraggingLoupe = false;
-                        });
-                      },
-                onPointerMove: widget.onPointTap == null || widget.n < 13
-                    ? null
-                    : (e) {
-                        final moved = _pointerDownPos != null &&
-                            (e.localPosition - _pointerDownPos!).distance > 6.0;
-                        final pt = _localToPoint(e.localPosition, size);
-                        setState(() {
-                          _loupeLocalPos = e.localPosition;
-                          _loupeGridPoint = pt;
-                          if (moved) _isDraggingLoupe = true;
-                        });
-                      },
-                onPointerUp: widget.onPointTap == null || widget.n < 13
-                    ? null
-                    : (e) {
-                        final wasDrag = _isDraggingLoupe;
-                        final targetPt = _loupeGridPoint;
-                        setState(() {
-                          _pointerDownPos = null;
-                          _loupeLocalPos = null;
-                          _loupeGridPoint = null;
-                          _isDraggingLoupe = false;
-                        });
-                        // 如果是拖动放大镜瞄准后松手，直接触发落子/选点回调
-                        if (wasDrag && targetPt != null) {
-                          widget.onPointTap?.call(targetPt);
-                        }
-                      },
-                onPointerCancel: widget.onPointTap == null || widget.n < 13
-                    ? null
-                    : (_) {
-                        setState(() {
-                          _pointerDownPos = null;
-                          _loupeLocalPos = null;
-                          _loupeGridPoint = null;
-                          _isDraggingLoupe = false;
-                        });
-                      },
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTapUp: widget.onPointTap == null
-                      ? null
-                      : (d) => _handleTap(d.localPosition, size),
-                  child: Stack(
-                    clipBehavior: Clip.none,
-                    children: [
-                      // 中世纪现代棋盘底座（暖棕高度阴影 h=12 + 温润胡桃木边，内部保持护眼榧木色）
-                      RepaintBoundary(
-                        child: Container(
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(16),
-                            border: Border.all(
-                              color: const Color(0xFF6B4423),
-                              width: 2.0,
-                            ),
-                            gradient: const RadialGradient(
-                              center: Alignment(-0.6, -0.8),
-                              radius: 1.4,
-                              colors: [
-                                Color(0xFFF2CD8C),
-                                WqTheme.boardA,
-                                WqTheme.boardB,
-                              ],
-                              stops: [0, 0.45, 1],
-                            ),
-                            boxShadow: WqTheme.paperShadow(h: 12.0),
-                          ),
-                          child: CustomPaint(
-                            size: size,
-                            painter: _BoardPainter(
-                              n: widget.n,
-                              pad: _pad,
-                              stones: widget.stones,
-                              lastMove: widget.lastMove,
-                              breathePoints: widget.breathePoints,
-                              breatheWarn: widget.breatheWarn,
-                              blinkPoints: widget.blinkPoints,
-                              glowCenter: widget.glowCenter,
-                              glowRadius: widget.glowRadius,
-                              pulse: _pulse,
-                              pop: _pop,
-                              popPoint: _popPoint,
-                              ghost: _ghost ?? widget.ghostStone,
-                              ghostColor: _ghostColor,
-                              ghostStones: widget.ghostStones,
-                              showCoords: widget.showCoords,
-                              moveNumbers: widget.moveNumbers,
-                              territoryOwnerMap: widget.territoryOwnerMap,
-                              deadStones: widget.deadStones,
-                              previewPoint:
-                                  _loupeGridPoint ?? widget.previewPoint,
-                              previewColor: widget.previewColor,
-                            ),
-                          ),
+      final allowZoom = widget.n >= 13;
+      final isZoomed = _currentScale > 1.15;
+
+      Widget boardSquare = SizedBox(
+        key: const ValueKey('wq-board-square'),
+        width: boardSize,
+        height: boardSize,
+        child: LayoutBuilder(builder: (context, box) {
+          final size = Size(box.maxWidth, box.maxWidth);
+          // 未放大且单指按住 13/19 路棋盘时启用随指局部放大镜；双指或已放大视图下直接用精准点击落子
+          final useLoupe =
+              widget.onPointTap != null && allowZoom && !isZoomed;
+
+          return Listener(
+            onPointerDown: (e) {
+              _activePointers++;
+              if (_activePointers >= 2) {
+                setState(() {
+                  _pointerDownPos = null;
+                  _loupeLocalPos = null;
+                  _loupeGridPoint = null;
+                  _isDraggingLoupe = false;
+                });
+                return;
+              }
+              if (!useLoupe) return;
+              final pt = _localToPoint(e.localPosition, size);
+              setState(() {
+                _pointerDownPos = e.localPosition;
+                _loupeLocalPos = e.localPosition;
+                _loupeGridPoint = pt;
+                _isDraggingLoupe = false;
+              });
+            },
+            onPointerMove: (e) {
+              if (!useLoupe || _activePointers >= 2) return;
+              final moved = _pointerDownPos != null &&
+                  (e.localPosition - _pointerDownPos!).distance > 6.0;
+              final pt = _localToPoint(e.localPosition, size);
+              setState(() {
+                _loupeLocalPos = e.localPosition;
+                _loupeGridPoint = pt;
+                if (moved) _isDraggingLoupe = true;
+              });
+            },
+            onPointerUp: (e) {
+              _activePointers = math.max(0, _activePointers - 1);
+              if (!useLoupe) return;
+              final wasDrag = _isDraggingLoupe;
+              final targetPt = _loupeGridPoint;
+              setState(() {
+                _pointerDownPos = null;
+                _loupeLocalPos = null;
+                _loupeGridPoint = null;
+                _isDraggingLoupe = false;
+              });
+              // 如果是拖动放大镜瞄准后松手，直接触发落子/选点回调
+              if (wasDrag && targetPt != null) {
+                widget.onPointTap?.call(targetPt);
+              }
+            },
+            onPointerCancel: (_) {
+              _activePointers = math.max(0, _activePointers - 1);
+              if (!useLoupe) return;
+              setState(() {
+                _pointerDownPos = null;
+                _loupeLocalPos = null;
+                _loupeGridPoint = null;
+                _isDraggingLoupe = false;
+              });
+            },
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapUp: widget.onPointTap == null
+                  ? null
+                  : (d) => _handleTap(d.localPosition, size),
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  // 中世纪现代棋盘底座（暖棕高度阴影 h=10 + 温润胡桃木边，内部保持护眼榧木色）
+                  RepaintBoundary(
+                    child: Container(
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: const Color(0xFF6B4423),
+                          width: 2.0,
+                        ),
+                        gradient: const RadialGradient(
+                          center: Alignment(-0.6, -0.8),
+                          radius: 1.4,
+                          colors: [
+                            Color(0xFFF2CD8C),
+                            WqTheme.boardA,
+                            WqTheme.boardB,
+                          ],
+                          stops: [0, 0.45, 1],
+                        ),
+                        boxShadow: WqTheme.paperShadow(h: 10.0),
+                      ),
+                      child: CustomPaint(
+                        size: size,
+                        painter: _BoardPainter(
+                          n: widget.n,
+                          pad: _pad,
+                          stones: widget.stones,
+                          lastMove: widget.lastMove,
+                          breathePoints: widget.breathePoints,
+                          breatheWarn: widget.breatheWarn,
+                          blinkPoints: widget.blinkPoints,
+                          glowCenter: widget.glowCenter,
+                          glowRadius: widget.glowRadius,
+                          pulse: _pulse,
+                          pop: _pop,
+                          popPoint: _popPoint,
+                          ghost: _ghost ?? widget.ghostStone,
+                          ghostColor: _ghostColor,
+                          ghostStones: widget.ghostStones,
+                          showCoords: widget.showCoords,
+                          moveNumbers: widget.moveNumbers,
+                          territoryOwnerMap: widget.territoryOwnerMap,
+                          deadStones: widget.deadStones,
+                          previewPoint:
+                              _loupeGridPoint ?? widget.previewPoint,
+                          previewColor: widget.previewColor,
                         ),
                       ),
-                      // 提子飞行动画层
-                      ..._flies.map((f) => AnimatedBuilder(
-                            animation: f.ctrl,
-                            builder: (context, _) {
-                              final t = Curves.easeInOutCubic
-                                  .transform(f.ctrl.value);
-                              final start = _pointOffset(f.point, size);
-                              final end = Offset(
-                                f.color == 2
-                                    ? size.width * 0.90
-                                    : size.width * 0.10,
-                                f.color == 2 ? -8 : size.height + 8,
-                              );
-                              final pos = Offset.lerp(start, end, t)!;
-                              final scale = 1 - 0.68 * t;
-                              return Positioned(
-                                left:
-                                    pos.dx - size.width * 0.047 * _stoneScale,
-                                top: pos.dy - size.width * 0.047 * _stoneScale,
-                                child: Transform.scale(
-                                  scale: scale,
-                                  child: Opacity(
-                                    opacity: (1 - t).clamp(0.0, 1.0),
-                                    child: SizedBox(
-                                      width: size.width * 0.094 * _stoneScale,
-                                      height: size.width * 0.094 * _stoneScale,
-                                      child: CustomPaint(
-                                        painter: _StonePainter(
-                                          color: f.color,
-                                          boardSize: size.width,
-                                        ),
-                                      ),
+                    ),
+                  ),
+                  // 提子飞行动画层
+                  ..._flies.map((f) => AnimatedBuilder(
+                        animation: f.ctrl,
+                        builder: (context, _) {
+                          final t = Curves.easeInOutCubic
+                              .transform(f.ctrl.value);
+                          final start = _pointOffset(f.point, size);
+                          final end = Offset(
+                            f.color == 2
+                                ? size.width * 0.90
+                                : size.width * 0.10,
+                            f.color == 2 ? -8 : -8,
+                          );
+                          final pos = Offset.lerp(start, end, t)!;
+                          final scale = 1 - 0.68 * t;
+                          return Positioned(
+                            left: pos.dx - size.width * 0.047 * _stoneScale,
+                            top: pos.dy - size.width * 0.047 * _stoneScale,
+                            child: Transform.scale(
+                              scale: scale,
+                              child: Opacity(
+                                opacity: (1 - t).clamp(0.0, 1.0),
+                                child: SizedBox(
+                                  width: size.width * 0.094 * _stoneScale,
+                                  height: size.width * 0.094 * _stoneScale,
+                                  child: CustomPaint(
+                                    painter: _StonePainter(
+                                      color: f.color,
+                                      boardSize: size.width,
                                     ),
                                   ),
                                 ),
-                              );
-                            },
-                          )),
+                              ),
+                            ),
+                          );
+                        },
+                      )),
 
-                      // 🔍 13/19路大棋盘随指高清局部放大镜（手指按住或滑动时浮现在手指上方，不挡视线）
-                      if (_loupeLocalPos != null && _loupeGridPoint != null)
-                        _buildMagnifierLoupe(size),
-                    ],
-                  ),
-                ),
-              );
-            }),
+                  // 🔍 13/19路大棋盘随指高清局部放大镜（未整体放大时单指按住自动浮现）
+                  if (_loupeLocalPos != null && _loupeGridPoint != null)
+                    _buildMagnifierLoupe(size),
+                ],
+              ),
+            ),
+          );
+        }),
+      );
+
+      // 13/19 路大棋盘包裹支持双指缩放 + 放大后拖移漫游的 InteractiveViewer
+      if (allowZoom) {
+        boardSquare = ClipRRect(
+          borderRadius: BorderRadius.circular(14),
+          child: InteractiveViewer(
+            transformationController: _zoomCtrl,
+            minScale: 1.0,
+            maxScale: 2.5,
+            // 未放大时禁止单指拖动整个棋盘，保证单指随指放大镜流畅滑行；放大后可自由单指拖动查看各角
+            panEnabled: isZoomed,
+            scaleEnabled: true,
+            boundaryMargin: EdgeInsets.zero,
+            child: boardSquare,
           ),
-          const SizedBox(height: 4),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: _pocketPill(
-              color: 1,
-              count: widget.capByWhite,
-              label: '白方提子',
+        );
+      }
+
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // 顶部单行极简胶囊栏：左「白方提子」，中「13/19路放大控制」，右「黑方提子」
+          SizedBox(
+            width: boardSize,
+            height: 28,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(minWidth: boardSize),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    _pocketPill(
+                      color: 1,
+                      count: widget.capByWhite,
+                      label: '白提',
+                    ),
+                    if (allowZoom) ...[
+                      const SizedBox(width: 8),
+                      GestureDetector(
+                        onTap: () => _toggleQuickZoom(boardSize),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 9, vertical: 2.5),
+                          decoration: BoxDecoration(
+                            color: isZoomed ? WqTheme.sun : WqTheme.greenSoft,
+                            borderRadius: BorderRadius.circular(999),
+                            border: WqTheme.border(),
+                            boxShadow: WqTheme.paperShadow(h: 3.5),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                isZoomed
+                                    ? Icons.zoom_out_map_rounded
+                                    : Icons.zoom_in_rounded,
+                                size: 13,
+                                color: WqTheme.ink,
+                              ),
+                              const SizedBox(width: 3),
+                              Text(
+                                isZoomed
+                                    ? '还原(${_currentScale.toStringAsFixed(1)}x)'
+                                    : '放大局部',
+                                style: const TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w900,
+                                  color: WqTheme.ink,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                    ] else
+                      const SizedBox(width: 12),
+                    _pocketPill(
+                      color: 2,
+                      count: widget.capByBlack,
+                      label: '黑提',
+                    ),
+                  ],
+                ),
+              ),
             ),
           ),
-          const SizedBox(height: 2),
+          const SizedBox(height: 4),
+          boardSquare,
         ],
       );
     });

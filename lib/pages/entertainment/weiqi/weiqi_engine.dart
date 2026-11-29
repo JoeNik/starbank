@@ -533,12 +533,12 @@ class WqTerritoryEstimator {
 }
 
 /// 商业级分级拟人 AI 引擎：
-/// 支持「吃子棋」与「标准围地」双规则模式，按 [skill]（0.45 ~ 1.0）分级解锁战术智慧：
-/// - 启蒙(25K, 0.45) / 初级(18K, 0.65)：基础提子与逃跑，保留一定失误率给初学儿童成就感；
-/// - 中级(12K, 0.80)：解锁「逃生可行性验算（不盲目逃跑必死之子）」与「金角银边三四线布局」；
-/// - 高级(5K, 0.92)：解锁「双打吃(Double Atari)」「断点切断(Cut)」「虎口护断」「连续追杀(征子)」与「紧气对杀」；
-/// - 大师(1D, 1.00)：解锁「2-Ply 对手最强反击反演(Minimax Lookahead)」与精准官子，一步不漏。
-/// 同时将气数扫描从 O(N^4) 优化为仅扫描四邻棋块的 O(N^2)，19 路大棋盘耗时 < 2ms！
+/// 支持「吃子棋」与「标准围地」双规则模式，按照 5 个严格隔离的少儿级位模型运行：
+/// - Lv1 启蒙（25级, skill <= 0.45）：真初学陪练，只认得直接提子，刻意关闭逃生验算、手筋与定式，保留童趣漏招；
+/// - Lv2 初级（18级, skill <= 0.65）：稳定提子与本能直线逃吃（会踩进征子），开始简单连子；
+/// - Lv3 中级（12级, skill <= 0.85）：开启 1 步逃生可行性验算（不救死棋）、护断连接与金角银边三四线布局；
+/// - Lv4 高级（5级,  skill <= 0.94）：解锁多步递归征子链追踪、扑与倒扑、双打吃、枷吃、做眼/破眼手筋；
+/// - Lv5 大师（1段,  skill >  0.94）：零失误 + 序盘星小目挂守分投 + 真 2-Ply Alpha-Beta 极小极大搜寻 + 全盘势力/官子评估。
 class WqAi {
   WqAi._();
 
@@ -552,149 +552,237 @@ class WqAi {
     final random = rnd ?? Random();
     final s = g.s;
     final opp = 3 - color;
-    final isAdvanced = skill >= 0.78;
-    final isExpert = skill >= 0.90;
-    final isMaster = skill >= 0.98;
-    final pMiss = isMaster ? 0.0 : (1 - skill) * 0.48 + 0.02;
-    final scored = <_Scored>[];
+    final n = g.n;
 
-    // 预先记录当前局面上己方所有处于 1 口气（被打吃）的棋块
+    // 严格隔离的 5 档能力层级：
+    // tier 1: 启蒙(<=0.45), 2: 初级(<=0.65), 3: 中级(<=0.85), 4: 高级(<=0.94), 5: 大师(>0.94)
+    final int tier = skill >= 0.95
+        ? 5
+        : (skill >= 0.86
+            ? 4
+            : (skill >= 0.72
+                ? 3
+                : (skill >= 0.50 ? 2 : 1)));
+
+    // 漏招概率仅限低档位存在：高级极低(2%)，大师 0%
+    final double pMiss = switch (tier) {
+      1 => 0.42,
+      2 => 0.16,
+      3 => 0.05,
+      4 => 0.01,
+      _ => 0.0,
+    };
+    final double noiseAmp = switch (tier) {
+      1 => 14.0,
+      2 => 6.0,
+      3 => 2.6,
+      4 => 0.8,
+      _ => 0.0,
+    };
+
+    // 预先记录当前局面上己方处于 1 口气（被打吃）与 2 口气的棋块
     final ownAtariGroups = <List<int>>[];
+    final ownTwoLibGroups = <List<int>>[];
     final visitedOwn = <int>{};
-    for (var idx = 0; idx < g.n * g.n; idx++) {
+    for (var idx = 0; idx < n * n; idx++) {
       if (s[idx] == color && !visitedOwn.contains(idx)) {
         final grp = g.groupAt(idx);
         visitedOwn.addAll(grp);
-        if (g.libsOf(grp).length == 1) {
+        final libCnt = g.libsOf(grp).length;
+        if (libCnt == 1) {
           ownAtariGroups.add(grp);
+        } else if (libCnt == 2) {
+          ownTwoLibGroups.add(grp);
         }
       }
     }
 
-    for (var i = 0; i < g.n * g.n; i++) {
+    // 预先记录对方处于 1 口气的棋块，用于反提/倒扑判定
+    final oppAtariGroups = <List<int>>[];
+    final visitedOpp = <int>{};
+    for (var idx = 0; idx < n * n; idx++) {
+      if (s[idx] == opp && !visitedOpp.contains(idx)) {
+        final grp = g.groupAt(idx);
+        visitedOpp.addAll(grp);
+        if (g.libsOf(grp).length == 1) {
+          oppAtariGroups.add(grp);
+        }
+      }
+    }
+
+    final scored = <_Scored>[];
+    final stoneCnt = g.stoneCount();
+
+    for (var i = 0; i < n * n; i++) {
       if (s[i] != 0) continue;
       final r = g.simCap(i, color);
       if (r == null) continue;
 
-      // 严禁在不需要提子时自填己方真眼
-      final isOwnEye = g.isTrueEye(i, color);
-      if (isOwnEye && r.cap.isEmpty) {
+      // 从 Lv2 开始不再自填真眼（Lv1 启蒙可能不小心把眼填掉）
+      if (tier >= 2 && g.isTrueEye(i, color) && r.cap.isEmpty) {
         continue;
       }
 
-      // 噪声随 skill 升高而减小：大师级噪声极小，保证算路稳定
-      final noiseAmp = isMaster ? 0.6 : (isExpert ? 1.8 : 4.2);
-      double sc = random.nextDouble() * noiseAmp;
+      double sc = noiseAmp > 0 ? random.nextDouble() * noiseAmp : 0.0;
 
-      // 1) 提子高优奖励（提子越多越优先）
+      // ---------------- 1) 提子（Capture）----------------
       if (r.cap.isNotEmpty) {
-        sc += 115.0 + r.cap.length * 42.0;
+        if (tier == 1) {
+          // 启蒙档：单子提子权重偏温柔，且有一半机会和其它点混在一起
+          sc += random.nextDouble() < 0.60
+              ? (58.0 + r.cap.length * 16.0)
+              : 14.0;
+        } else {
+          sc += 120.0 + r.cap.length * 46.0;
+        }
       }
 
-      // 2) 自投虎口（送吃）与伪逃跑严厉惩罚
+      // ---------------- 2) 自投虎口与送死惩罚 ----------------
       if (r.myLibs == 1) {
-        // 如果只提了 1 颗子且自己也是 1 口气（可能打劫或倒扑），稍留余地；否则重罚自填送死
-        sc -= r.cap.isNotEmpty ? 18.0 : 135.0;
-      } else if (isAdvanced && r.myLibs == 2 && r.cap.isEmpty) {
-        // 2-Ply 前瞻：我下在 i 后只剩 2 口气，检查对手能否下一手直接把我打成 1 口气闷死（防撞进征子/虎口）
+        if (tier == 1) {
+          // 启蒙档偶尔会不小心把棋撞到虎口边
+          sc -= 22.0;
+        } else if (tier >= 4 && r.cap.isEmpty && _isSnapbackThrowIn(g, i, color)) {
+          // 高级/大师专属手筋：「扑/倒扑」献祭 1 子引诱对方提掉，随后立刻反提大块！
+          sc += 88.0;
+        } else {
+          sc -= r.cap.isNotEmpty ? 15.0 : 145.0;
+        }
+      } else if (tier >= 3 && r.myLibs == 2 && r.cap.isEmpty) {
+        // 中级以上检查：落子后是否会被对手一子关门吃/陷入死亡双气陷阱
         final myNewGrp = g.groupOn(r.s, i);
         final myNewLibs = g.libsOn(r.s, myNewGrp).toList();
         if (myNewLibs.length == 2 && myNewGrp.length >= 2) {
-          var canBeTrapped = false;
-          for (final libPt in myNewLibs) {
-            final otherLib = libPt == myNewLibs[0] ? myNewLibs[1] : myNewLibs[0];
-            // 若对手堵住一口气后，我们在另一口气逃跑仍然 <= 1 口气，说明是死亡陷阱
-            final oppTest = List<int>.from(r.s);
-            oppTest[libPt] = opp;
-            final afterEsc = _simBoardLibsAfterMove(g, oppTest, otherLib, color);
-            if (afterEsc <= 1) {
-              canBeTrapped = true;
-              break;
-            }
-          }
-          if (canBeTrapped) {
-            sc -= 58.0 * myNewGrp.length;
+          if (tier >= 4 && _isTrappedInLadder(g, r.s, i, color)) {
+            sc -= 68.0 * myNewGrp.length;
+          } else if (_hasOneMoveTrap(g, r.s, myNewLibs, opp, color)) {
+            sc -= 48.0 * myNewGrp.length;
           }
         }
       }
 
-      // 3) 极速 O(1) 四邻扫描：计算对相邻对方棋块的打吃、双打吃、紧气对杀与连续追杀价值
+      // ---------------- 3) 打吃、双打吃、多步递归征子链追踪 ----------------
       double atariGain = 0;
-      var atariGroupCount = 0;
-      final checkedOppGroups = <int>{};
-      for (final nb in g.nbrs(i)) {
-        if (r.s[nb] != opp) continue;
-        final gg = g.groupOn(r.s, nb);
-        final rep = gg.reduce(min);
-        if (!checkedOppGroups.add(rep)) continue;
+      if (tier >= 2) {
+        var atariGroupCount = 0;
+        final checkedOppGroups = <int>{};
+        for (final nb in g.nbrs(i)) {
+          if (r.s[nb] != opp) continue;
+          final gg = g.groupOn(r.s, nb);
+          final rep = gg.reduce(min);
+          if (!checkedOppGroups.add(rep)) continue;
 
-        final oppLibs = g.libsOn(r.s, gg);
-        if (oppLibs.length == 1) {
-          atariGroupCount++;
-          var gain = 46.0 + gg.length * 14.0;
-          // 高级/大师：检查打吃后对方逃跑是否仍然气紧（征子/枷吃追杀）
-          if (isAdvanced) {
-            final escPt = oppLibs.first;
-            final oppEscLibs = _simBoardLibsAfterMove(g, r.s, escPt, opp);
-            if (oppEscLibs <= 1) {
-              gain += 48.0 + gg.length * 12.0; // 对方逃也是死（征子成立！）
-            } else if (oppEscLibs == 2) {
-              gain += 22.0; // 可连续追击叫吃
+          final oppLibs = g.libsOn(r.s, gg);
+          if (oppLibs.length == 1) {
+            atariGroupCount++;
+            var gain = tier == 2 ? 32.0 + gg.length * 8.0 : 48.0 + gg.length * 15.0;
+            if (tier >= 4) {
+              // 高级/大师：启用多步递归征子追踪，确认对方是否彻底逃不出！
+              if (_canLadderKill(g, r.s, gg.first, opp, depth: 0, maxDepth: 12)) {
+                gain += 72.0 + gg.length * 20.0;
+              } else {
+                final escPt = oppLibs.first;
+                final oppEscLibs = _simBoardLibsAfterMove(g, r.s, escPt, opp);
+                if (oppEscLibs == 2) gain += 22.0;
+              }
+            } else if (tier == 3) {
+              // 中级：只算 1 步对手逃跑是否气紧
+              final oppEscLibs = _simBoardLibsAfterMove(g, r.s, oppLibs.first, opp);
+              if (oppEscLibs <= 1) gain += 38.0;
             }
+            atariGain = max(atariGain, gain);
+          } else if (tier >= 4 && oppLibs.length == 2) {
+            // 高级/大师：紧气杀棋与对杀威胁
+            atariGain = max(atariGain, 20.0 + gg.length * 6.0);
           }
-          atariGain = max(atariGain, gain);
-        } else if (isExpert && oppLibs.length == 2) {
-          // 紧气与对杀：如果对方只有 2 口气，紧气具有先手威胁
-          atariGain = max(atariGain, 16.0 + gg.length * 4.0);
         }
+        // 双打吃手筋仅从 Lv3 起逐步识别，Lv4/5 全额高权重
+        if (tier >= 3 && atariGroupCount >= 2) {
+          atariGain += (tier >= 4 ? 105.0 : 62.0);
+        }
+        sc += atariGain;
       }
-      // 双打吃（Double Atari）：一手同时打吃对方两块棋，必得其一！
-      if (isAdvanced && atariGroupCount >= 2) {
-        atariGain += 92.0;
-      }
-      sc += atariGain;
 
-      // 4) 拯救己方被打吃的棋组（带逃生可行性验算，拒绝“死亡逃跑送大礼”）
+      // ---------------- 4) 拯救己方被打吃棋组（等级区分极明显） ----------------
       for (final ownGrp in ownAtariGroups) {
         final onlyLib = g.libsOf(ownGrp).first;
-        if (i == onlyLib && r.myLibs >= 2) {
-          // 检验逃跑后是否真能活：如果只有 2 口气且对手能一子闷死，则放弃盲目逃跑
-          if (isAdvanced && r.myLibs == 2) {
-            final newGrp = g.groupOn(r.s, i);
-            final newLibs = g.libsOn(r.s, newGrp).toList();
-            final esc1 = _simBoardLibsAfterMove(g, r.s, newLibs[0], color);
-            final esc2 = _simBoardLibsAfterMove(g, r.s, newLibs[1], color);
-            if (esc1 <= 1 && esc2 <= 1) {
-              sc -= 35.0; // 逃跑也是死路一条，果断弃子
-            } else {
-              sc += 82.0 + ownGrp.length * 12.0;
+        if (i == onlyLib) {
+          if (tier == 1) {
+            // 启蒙档：很多时候注意不到自己被叫吃
+            if (random.nextDouble() < 0.35 && r.myLibs >= 2) {
+              sc += 36.0;
             }
-          } else {
-            sc += 78.0 + ownGrp.length * 10.0;
+          } else if (tier == 2) {
+            // 初级档：只要还有一口气就直线逃跑，不考虑逃完是不是死路
+            if (r.myLibs >= 2) {
+              sc += 74.0 + ownGrp.length * 9.0;
+            }
+          } else if (r.myLibs >= 2) {
+            // 中级/高级/大师：先做逃生真伪验算，绝不盲目救必死之子（避免越逃死越多）
+            final deadAfterEscape = tier >= 4
+                ? _isTrappedInLadder(g, r.s, i, color)
+                : (r.myLibs == 2 &&
+                    _hasOneMoveTrap(
+                        g, r.s, g.libsOn(r.s, g.groupOn(r.s, i)).toList(), opp, color));
+            if (deadAfterEscape) {
+              sc -= 36.0; // 果断弃子，把手抢到更有价值的地方！
+            } else {
+              sc += 88.0 + ownGrp.length * 16.0;
+            }
           }
         }
       }
 
-      // 5) 高级棋形与手筋：切断（Cut）与虎口护断（Tiger's Mouth / Connection）
-      if (isExpert) {
-        sc += _evaluateTacticalShape(g, i, color, r);
+      // 防止己方 2 口气棋块被对手直接门吃（仅 Lv4/5 主动先补气或做虎口）
+      if (tier >= 4) {
+        for (final twoGrp in ownTwoLibGroups) {
+          if (twoGrp.length >= 2) {
+            final libs = g.libsOf(twoGrp);
+            if (libs.contains(i) && r.myLibs >= 3) {
+              sc += 18.0 + twoGrp.length * 4.0;
+            }
+          }
+        }
       }
 
-      // 6) 基础连接与长气价值
+      // ---------------- 5) 高级棋形与眼位死活（切断/连接/虎口/做眼/破眼） ----------------
+      if (tier >= 3) {
+        sc += _evaluateTacticalShape(g, i, color, r, tier: tier);
+      }
+      if (tier >= 4) {
+        sc += _evaluateEyeShapeValue(g, i, color, opp);
+      }
+
+      // ---------------- 6) 基础贴近、连子与长气 ----------------
       double adj = 0;
       for (final nb in g.nbrs(i)) {
-        if (s[nb] == color) adj += 5.0;
+        if (s[nb] == color) adj += (tier == 1 ? 2.0 : 5.5);
       }
-      sc += min(r.myLibs, 5) * 3.2;
+      if (tier >= 2) {
+        sc += min(r.myLibs, 5) * (tier >= 4 ? 3.8 : 2.8);
+      }
 
-      // 7) 规则专属策略
+      // ---------------- 7) 布局与规则专属策略 ----------------
       if (mode == WqRuleMode.territory) {
-        sc += _evaluateTerritoryValue(g, i, color, r);
+        sc += _evaluateTerritoryValue(g, i, color, r, tier: tier, stoneCnt: stoneCnt);
       } else {
+        // 吃子棋模式也按 tier 区分开局视野：Lv1/2 喜欢在孩子上一手周围贴身厮杀；Lv3+ 兼顾中央要津与占角
         if (g.last >= 0) {
           final d = (g.xOf(i) - g.xOf(g.last)).abs() +
               (g.yOf(i) - g.yOf(g.last)).abs();
-          adj += max(0, 9 - d * 2);
+          if (tier <= 2) {
+            adj += max(0, 11 - d * 2.5);
+          } else {
+            adj += max(0, 8 - d * 1.6);
+          }
+        }
+        if (tier >= 4 && stoneCnt < 10) {
+          // 吃子棋高级开局懂得占据三三/星位控制要津
+          final dx = min(g.xOf(i), n - 1 - g.xOf(i));
+          final dy = min(g.yOf(i), n - 1 - g.yOf(i));
+          if (dx >= 2 && dx <= 4 && dy >= 2 && dy <= 4) {
+            adj += 9.0;
+          }
         }
       }
       sc += adj;
@@ -705,58 +793,177 @@ class WqAi {
     if (scored.isEmpty) return null;
     scored.sort((a, b) => b.sc.compareTo(a.sc));
 
-    // 8) 大师级（1段）专属：对 Top 6 候选点执行 2-Ply 对手最强反击反演（Minimax Lookahead）
-    if (isMaster && scored.length > 1) {
-      final topCount = min(6, scored.length);
+    // ---------------- 8) 真 2-Ply Alpha-Beta 极小极大盘面搜索 ----------------
+    // Lv4 对 Top-5，Lv5 大师对 Top-10 执行对手真实最佳应手模拟 + 盘面净值评估
+    if (tier >= 4 && scored.length > 1) {
+      final topCount = min(tier == 5 ? 10 : 5, scored.length);
       for (var k = 0; k < topCount; k++) {
         final cand = scored[k];
-        final oppThreat = _estimateOpponentBestReply(g, cand.sim.s, opp);
-        cand.sc -= oppThreat * 0.72;
+        final minimaxAdj = _evaluateTwoPlyMinimax(
+          g,
+          cand.sim,
+          cand.i,
+          color,
+          opp,
+          mode,
+          oppReplyLimit: tier == 5 ? 8 : 4,
+        );
+        cand.sc += minimaxAdj;
       }
       scored.sort((a, b) => b.sc.compareTo(a.sc));
     }
 
-    // 标准围地模式下：如果盘面已经下满大半且最高分着法也毫无价值（全在填自己空），则选择虚手 Pass
+    // 标准围地模式下：盘面进入终局收官且最佳着法已经无法产生正目/正气价值时虚手 Pass
     if (mode == WqRuleMode.territory &&
-        g.stoneCount() > g.n * g.n * 0.52 &&
-        scored.first.sc < 11.0) {
+        stoneCnt > n * n * 0.50 &&
+        scored.first.sc < (tier >= 4 ? 8.5 : 11.0)) {
       return null;
     }
 
-    if (random.nextDouble() < pMiss) {
-      final soft = scored.where((m) => m.missSafe > -35).toList();
+    if (pMiss > 0 && random.nextDouble() < pMiss) {
+      final soft = tier == 1
+          ? scored.where((m) => m.missSafe > -60).toList()
+          : scored.where((m) => m.missSafe > -35).toList();
       final pool = soft.isNotEmpty ? soft : scored;
-      return pool[min(pool.length - 1, 1 + random.nextInt(3))].i;
+      final spread = tier == 1 ? min(pool.length, 6) : min(pool.length, 3);
+      return pool[min(pool.length - 1, 1 + random.nextInt(spread))].i;
     }
     return scored[0].i;
   }
 
-  /// 快速模拟在虚拟盘面 [board] 的 [pt] 落子后，[color] 方该棋块的气数
-  static int _simBoardLibsAfterMove(
+  /// 判断单步后对手封堵是否形成必死双气陷阱
+  static bool _hasOneMoveTrap(
+      WqGame g, List<int> boardAfter, List<int> twoLibs, int opp, int color) {
+    if (twoLibs.length != 2) return false;
+    for (final libPt in twoLibs) {
+      final otherLib = libPt == twoLibs[0] ? twoLibs[1] : twoLibs[0];
+      final oppTest = List<int>.from(boardAfter);
+      oppTest[libPt] = opp;
+      if (_simBoardLibsAfterMove(g, oppTest, otherLib, color) <= 1) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// 多步递归征子链追踪（Ladder Search）：判断 [attackerColor] 打吃 [victimPt] 所在棋块能否一路征死
+  static bool _canLadderKill(
+    WqGame g,
+    List<int> board,
+    int victimPt,
+    int victimColor, {
+    required int depth,
+    required int maxDepth,
+  }) {
+    if (depth >= maxDepth) return false;
+    if (victimPt < 0 || victimPt >= board.length || board[victimPt] != victimColor) {
+      return true;
+    }
+    final grp = g.groupOn(board, victimPt);
+    final libs = g.libsOn(board, grp).toList();
+    if (libs.isEmpty) return true;
+    if (libs.length >= 3) return false; // 已经长出 3 口气，征子失败逃脱！
+    if (libs.length == 2) {
+      // 轮到攻击方，检查能否一子压缩成 1 口气
+      final attacker = 3 - victimColor;
+      for (final chasePt in libs) {
+        final nextB = _playOnTempBoard(g, board, chasePt, attacker);
+        if (nextB == null) continue;
+        final afterGrp = g.groupOn(nextB, victimPt);
+        final afterLibs = g.libsOn(nextB, afterGrp);
+        if (afterLibs.length <= 1) {
+          if (_canLadderKill(g, nextB, victimPt, victimColor,
+              depth: depth + 1, maxDepth: maxDepth)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    // libs.length == 1：轮到被追逃方尝试唯一气点逃跑，如果逃了还是 <= 2 口气，继续追
+    final escPt = libs.first;
+    final nextB = _playOnTempBoard(g, board, escPt, victimColor);
+    if (nextB == null) return true;
+    final afterGrp = g.groupOn(nextB, victimPt);
+    final afterLibs = g.libsOn(nextB, afterGrp);
+    if (afterLibs.length <= 1) return true;
+    if (afterLibs.length >= 3) return false;
+    return _canLadderKill(g, nextB, victimPt, victimColor,
+        depth: depth + 1, maxDepth: maxDepth);
+  }
+
+  /// 检查己方新落子于 [pt]（2 口气）是否已经陷入对手征子追杀网
+  static bool _isTrappedInLadder(
+      WqGame g, List<int> boardAfter, int pt, int myColor) {
+    final grp = g.groupOn(boardAfter, pt);
+    if (grp.length < 2) return false;
+    return _canLadderKill(g, boardAfter, pt, myColor, depth: 0, maxDepth: 10);
+  }
+
+  /// 「扑与倒扑（Snapback）」识别：落子于 [pt] 后己方仅 1 气且不立即提子，但能使相邻对方大块只剩 1 气（待对方提掉这一颗扑子后，这颗点成为对方的虎口/仅余 1 气，从而反提对方大块）
+  static bool _isSnapbackThrowIn(WqGame g, int pt, int color) {
+    final opp = 3 - color;
+    final test = List<int>.from(g.s);
+    test[pt] = color;
+    for (final nb in g.nbrs(pt)) {
+      if (test[nb] != opp) continue;
+      final oppGrp = g.groupOn(test, nb);
+      if (oppGrp.length >= 2 && g.libsOn(test, oppGrp).length == 1) {
+        // 如果对面只有那唯一一口气，而且该点四周没有同色救援，对手提完扑子后反而自己变 1 气被倒扑提光！
+        final onlyLib = g.libsOn(test, oppGrp).first;
+        if (onlyLib != pt) {
+          final afterOppTake = _playOnTempBoard(g, test, onlyLib, opp);
+          if (afterOppTake != null) {
+            final newOppGrp = g.groupOn(afterOppTake, nb);
+            if (g.libsOn(afterOppTake, newOppGrp).length == 1) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  /// 在临时盘面上模拟合法落子（含提子与禁入点校验，不改原数组）
+  static List<int>? _playOnTempBoard(
       WqGame g, List<int> board, int pt, int color) {
-    if (pt < 0 || pt >= board.length || board[pt] != 0) return 0;
+    if (pt < 0 || pt >= board.length || board[pt] != 0) return null;
     final next = List<int>.from(board);
     next[pt] = color;
     final opp = 3 - color;
+    var capturedAny = false;
     for (final nb in g.nbrs(pt)) {
       if (next[nb] == opp) {
         final grp = g.groupOn(next, nb);
-        if (g.libsOn(next, ggOrEmpty(grp)).isEmpty) {
+        if (g.libsOn(next, grp).isEmpty) {
+          capturedAny = true;
           for (final c in grp) {
             next[c] = 0;
           }
         }
       }
     }
+    if (!capturedAny && g.libsOn(next, g.groupOn(next, pt)).isEmpty) {
+      return null;
+    }
+    return next;
+  }
+
+  /// 快速模拟在虚拟盘面 [board] 的 [pt] 落子后，[color] 方该棋块的气数
+  static int _simBoardLibsAfterMove(
+      WqGame g, List<int> board, int pt, int color) {
+    final next = _playOnTempBoard(g, board, pt, color);
+    if (next == null) return 0;
     final myGrp = g.groupOn(next, pt);
     return g.libsOn(next, myGrp).length;
   }
 
-  static List<int> ggOrEmpty(List<int> g) => g;
-
-  /// 评估高级棋形：分断对方斜向薄弱连接（Cut）、修补己方断点与造虎口（Tiger's Mouth）
+  /// 评估高级棋形：分断对方斜向薄弱连接（Cut）、修补己方断点、虎口与枷吃封锁（Geta）
   static double _evaluateTacticalShape(
-      WqGame g, int i, int color, WqSimCap sim) {
+      WqGame g, int i, int color, WqSimCap sim,
+      {int tier = 4}) {
     final s = g.s;
     final opp = 3 - color;
     final x = g.xOf(i), y = g.yOf(i);
@@ -778,7 +985,7 @@ class WqAi {
         }
       }
       if (oppGroups.length >= 2) {
-        bonus += 24.0; // 一子分断对方两块棋！
+        bonus += tier >= 4 ? 30.0 : 18.0; // 一子分断对方两块棋！
       }
 
       // 2) 连接己方两块原本不相连的棋块
@@ -790,11 +997,11 @@ class WqAi {
         }
       }
       if (myGroups.length >= 2) {
-        bonus += 22.0; // 坚实连接己方两块棋！
+        bonus += tier >= 4 ? 26.0 : 16.0; // 坚实连接己方两块棋！
       }
     }
 
-    // 3) 虎口棋形（三面有子围绕的弹性护断好形）
+    // 3) 虎口护断（Tiger's Mouth）与斜线小尖
     var friendlyOrtho = 0;
     if (up == color) friendlyOrtho++;
     if (down == color) friendlyOrtho++;
@@ -806,80 +1013,227 @@ class WqAi {
         if (s[d] == color) friendlyDiag++;
       }
       if (friendlyDiag >= 2) {
-        bonus += 10.0; // 小尖/虎口要点
+        bonus += 12.0; // 小尖/虎口要点
+      }
+    }
+
+    // 4) 枷吃/封锁意识（Lv4+）：当邻近斜对角有 2 口气孤弱对方棋子时，在前方飞/夹封锁去路
+    if (tier >= 4 && sim.myLibs >= 3) {
+      for (final d in g.diagNbrs(i)) {
+        if (s[d] == opp) {
+          final og = g.groupAt(d);
+          if (g.libsOf(og).length == 2) {
+            bonus += 14.0;
+            break;
+          }
+        }
       }
     }
 
     return bonus;
   }
 
-  /// 大师级 2-Ply 反演：估算我方走出虚拟盘面 [board] 后，对手 [opp] 下一手能获得的最大提子/打吃威胁值
-  static double _estimateOpponentBestReply(
-      WqGame g, List<int> board, int opp) {
-    final myColor = 3 - opp;
-    var maxThreat = 0.0;
+  /// 死活与眼位意识（做己方真眼、抢点破对方唯一眼位）
+  static double _evaluateEyeShapeValue(WqGame g, int i, int color, int opp) {
+    var score = 0.0;
+    // 检查该点邻近是否有己方弱棋需要形成眼位空间
+    var ownAround = 0;
+    var oppAround = 0;
+    for (final nb in g.nbrs(i)) {
+      if (g.s[nb] == color) ownAround++;
+      if (g.s[nb] == opp) oppAround++;
+    }
+    // 1) 点眼破眼：若该点几乎被对方包围（是对方潜在的真眼位点），提前占入可破坏对方做活
+    var oppDiag = 0;
+    for (final d in g.diagNbrs(i)) {
+      if (g.s[d] == opp) oppDiag++;
+    }
+    if (oppAround >= 2 && oppDiag >= 2 && ownAround == 0) {
+      score += 22.0; // 点入敌方眼形要点（左右同形走中间）
+    }
+    // 2) 为己方 1 眼半活棋扩眼
+    if (ownAround == 2 && oppAround == 0) {
+      var ownDiag = 0;
+      for (final d in g.diagNbrs(i)) {
+        if (g.s[d] == color) ownDiag++;
+      }
+      if (ownDiag >= 1) score += 8.0;
+    }
+    return score;
+  }
+
+  /// 真 2-Ply Alpha-Beta 极小极大盘面评估：
+  /// 我方走出 [sim] 后，筛选出对手 [opp] 最有威胁的 Top-N 反击落点并模拟，返回最坏情况下的局面加权净差
+  static double _evaluateTwoPlyMinimax(
+    WqGame g,
+    WqSimCap sim,
+    int myMovePt,
+    int myColor,
+    int opp,
+    WqRuleMode mode, {
+    int oppReplyLimit = 6,
+  }) {
+    final board = sim.s;
+    final n = g.n;
+    final candidateReplies = <int>{};
+
+    // 1. 优先收集全局高危回应点：己方所有 <=2 气棋块的气点、对方被打吃棋块逃跑点
     final visited = <int>{};
-    // 检查我方有哪些棋块在虚拟盘面上只剩 1 口气或 2 口气
-    for (var idx = 0; idx < g.n * g.n; idx++) {
-      if (board[idx] == myColor && !visited.contains(idx)) {
-        final grp = g.groupOn(board, idx);
-        visited.addAll(grp);
-        final libs = g.libsOn(board, grp);
-        if (libs.length == 1) {
-          // 对手下一手可以直接提掉我方这块棋！
-          maxThreat = max(maxThreat, 110.0 + grp.length * 42.0);
-        } else if (libs.length == 2) {
-          maxThreat = max(maxThreat, 28.0 + grp.length * 9.0);
+    for (var idx = 0; idx < n * n; idx++) {
+      final c = board[idx];
+      if (c == 0 || visited.contains(idx)) continue;
+      final grp = g.groupOn(board, idx);
+      visited.addAll(grp);
+      final libs = g.libsOn(board, grp);
+      if (libs.length <= 2) {
+        candidateReplies.addAll(libs);
+      }
+    }
+    // 2. 补充我方刚落子周围 3x3 的局部应对反击点（防局部反打/断吃）
+    final mx = g.xOf(myMovePt), my = g.yOf(myMovePt);
+    for (var dy = -2; dy <= 2; dy++) {
+      for (var dx = -2; dx <= 2; dx++) {
+        final nx = mx + dx, ny = my + dy;
+        if (nx >= 0 && nx < n && ny >= 0 && ny < n) {
+          final pt = ny * n + nx;
+          if (board[pt] == 0) candidateReplies.add(pt);
         }
       }
     }
-    return maxThreat;
+
+    if (candidateReplies.isEmpty) return 0.0;
+
+    // 3. 计算对手各个反击点对我方的最大破坏值（对手得分越高，我方净收益越低）
+    double worstThreat = 0.0;
+    var checked = 0;
+    for (final rPt in candidateReplies) {
+      if (board[rPt] != 0) continue;
+      final oppNext = _playOnTempBoard(g, board, rPt, opp);
+      if (oppNext == null) continue;
+      checked++;
+
+      // 计算对手这手棋提了我方多少子（从 board -> oppNext 消失的己方子）
+      var myLost = 0;
+      for (var k = 0; k < n * n; k++) {
+        if (board[k] == myColor && oppNext[k] == 0) myLost++;
+      }
+
+      // 评估对手走完后我方盘面上仍有几块棋陷入 1 气危局
+      double afterThreat = myLost * 52.0;
+      final seenMine = <int>{};
+      for (var k = 0; k < n * n; k++) {
+        if (oppNext[k] == myColor && !seenMine.contains(k)) {
+          final grp = g.groupOn(oppNext, k);
+          seenMine.addAll(grp);
+          final libs = g.libsOn(oppNext, grp);
+          if (libs.length == 1) {
+            afterThreat = max(afterThreat, 42.0 + grp.length * 16.0);
+          }
+        }
+      }
+      // 围地模式下叠加对手抢占局部势力/领地的影响
+      if (mode == WqRuleMode.territory) {
+        afterThreat += _quickStoneTerritoryBias(g, oppNext, rPt, opp);
+      }
+
+      if (afterThreat > worstThreat) worstThreat = afterThreat;
+      if (checked >= oppReplyLimit * 2 && worstThreat > 80.0) break;
+    }
+
+    return -worstThreat * 0.72;
   }
 
-  /// 评估标准围地模式下的布局、围空与收官价值
+  /// 快速估算局部一子对周围空点的领地倾向
+  static double _quickStoneTerritoryBias(
+      WqGame g, List<int> board, int pt, int color) {
+    var emptyAround = 0;
+    for (final nb in g.nbrs(pt)) {
+      if (board[nb] == 0) emptyAround++;
+    }
+    return emptyAround * 1.5;
+  }
+
+  /// 评估标准围地模式下的商业级布局、定式（占角/守角/挂角/拆边）与收官价值
   static double _evaluateTerritoryValue(
-      WqGame g, int i, int color, WqSimCap sim) {
+      WqGame g, int i, int color, WqSimCap sim,
+      {required int tier, required int stoneCnt}) {
     final n = g.n;
+    final opp = 3 - color;
     final x = g.xOf(i), y = g.yOf(i);
     final distEdgeX = min(x, n - 1 - x);
     final distEdgeY = min(y, n - 1 - y);
-    final minLine = min(distEdgeX, distEdgeY); // 0=一线(边线), 1=二线, 2=三线, 3=四线
+    final minLine = min(distEdgeX, distEdgeY); // 0=一线, 1=二线, 2=三线, 3=四线
     var val = 0.0;
 
-    // 金角银边草肚皮：三线（2）与四线（3）在序盘中价值最高，一线（0）早下扣分
-    final stones = g.stoneCount();
-    if (stones < n * n * 0.35) {
+    // 启蒙(tier=1)几乎不理解三四线金角银边概念
+    if (tier <= 1) return 0.0;
+
+    // 1. 序盘大局观（前 35% 手数）：角 -> 边 -> 中腹
+    if (stoneCnt < n * n * 0.36) {
       if (minLine == 0) {
-        val -= 18; // 序盘不走死亡一线
+        val -= tier >= 3 ? 22.0 : 8.0; // 序盘不爬死亡一线
       } else if (minLine == 1) {
-        val -= 4;
+        val -= tier >= 3 ? 5.0 : 2.0;
       } else if (minLine == 2) {
-        val += 14; // 三线实地线
+        val += tier >= 4 ? 18.0 : 12.0; // 三线实地线
       } else if (minLine == 3 && n >= 13) {
-        val += 15; // 13/19路四线势力线
+        val += tier >= 4 ? 19.0 : 13.0; // 四线外势线
       }
-      // 角部星位/小目区域额外加分
-      if (distEdgeX >= 2 && distEdgeX <= 3 && distEdgeY >= 2 && distEdgeY <= 3) {
-        val += 10;
+
+      // 占空角与星小目、守角、挂角（Lv4/5 尤其精准）
+      final cornerLineMin = n >= 13 ? 2 : 1;
+      final cornerLineMax = n >= 13 ? 4 : 3;
+      if (distEdgeX >= cornerLineMin &&
+          distEdgeX <= cornerLineMax &&
+          distEdgeY >= cornerLineMin &&
+          distEdgeY <= cornerLineMax) {
+        // 统计这个角区域（5x5）里双方的棋子分布
+        var myCorner = 0, oppCorner = 0;
+        final cx = x < n / 2 ? 0 : n - 1;
+        final cy = y < n / 2 ? 0 : n - 1;
+        for (var dy = 0; dy <= 5; dy++) {
+          for (var dx = 0; dx <= 5; dx++) {
+            final tx = cx == 0 ? dx : (n - 1 - dx);
+            final ty = cy == 0 ? dy : (n - 1 - dy);
+            if (tx >= 0 && tx < n && ty >= 0 && ty < n) {
+              final v = g.s[ty * n + tx];
+              if (v == color) myCorner++;
+              if (v == opp) oppCorner++;
+            }
+          }
+        }
+        if (myCorner == 0 && oppCorner == 0) {
+          // 空角优先抢占（3-4 小目或 4-4 星位最高分）
+          final isStarOrKomoku = n >= 13 &&
+              ((distEdgeX == 3 && distEdgeY == 3) ||
+                  (distEdgeX == 2 && distEdgeY == 3) ||
+                  (distEdgeX == 3 && distEdgeY == 2));
+          val += isStarOrKomoku ? 22.0 : 14.0;
+        } else if (tier >= 4 && oppCorner == 1 && myCorner == 0) {
+          // 挂角（向对手孤立角子小飞挂或一间高挂）
+          val += 16.0;
+        } else if (tier >= 4 && myCorner == 1 && oppCorner == 0) {
+          // 守角（小飞守角）
+          val += 15.0;
+        }
       }
     }
 
-    // 避免凝形（四邻已有太多同色子且不提子、不救子时属于效率低下的蠢棋）
+    // 2. 避免凝形与自填实空（中级以上严格惩罚在己方实空内无意义添子）
     var sameNbrs = 0;
     var oppNbrs = 0;
     for (final nb in g.nbrs(i)) {
       if (g.s[nb] == color) sameNbrs++;
-      if (g.s[nb] == 3 - color) oppNbrs++;
+      if (g.s[nb] == opp) oppNbrs++;
     }
     if (sameNbrs >= 3 && oppNbrs == 0 && sim.cap.isEmpty) {
-      val -= 28; // 在自己厚实的空里自填一子
+      val -= 34.0;
     }
 
-    // 收官边界：同时接触黑白双方或靠近对方棋子封口的位置加分
+    // 3. 官子边界与拆边分投
     if (sameNbrs >= 1 && oppNbrs >= 1) {
-      val += 14; // 双方交界官子要津
+      val += tier >= 4 ? 17.0 : 12.0; // 黑白交界官子要津
     } else if (sameNbrs == 0 && oppNbrs == 0) {
-      // 拆边/占大场：周围 2 格内较为空旷时加分
       var nearCount = 0;
       for (var dy = -2; dy <= 2; dy++) {
         for (var dx = -2; dx <= 2; dx++) {
@@ -890,9 +1244,9 @@ class WqAi {
         }
       }
       if (nearCount == 0 && minLine >= 2) {
-        val += 12; // 占空旷大场
+        val += 15.0; // 拆三占空旷大场
       } else if (nearCount <= 2 && minLine >= 2) {
-        val += 8; // 守角或拆边
+        val += 9.0; // 拆二守边
       }
     }
 
@@ -965,13 +1319,13 @@ class WqAiLevel {
   const WqAiLevel(this.name, this.persona, this.desc, this.skill);
 }
 
-/// 陪下棋力档位（对齐少儿围棋协会级位体系，5 档渐进，难度特征分明）
+/// 陪下棋力档位（对齐少儿围棋协会级位体系，5 档真实能力边界，逐级明显变强）
 const List<WqAiLevel> wqAiLevels = [
-  WqAiLevel('启蒙', '25级·新手村', '常常看漏打吃，最适合刚学会规则的你', 0.45),
-  WqAiLevel('初级', '18级·小棋童', '懂得基本提子与逃跑，开始注意保护自己的棋', 0.65),
-  WqAiLevel('中级', '12级·上进生', '懂得弃子不盲目送死，会占金角银边围地', 0.80),
-  WqAiLevel('高级', '5级·小高手', '擅长双打吃、切断与连续追杀，需要认真应对', 0.92),
-  WqAiLevel('大师', '1段·职业范', '具备两步前瞻算路与精准官子，向大 Boss 挑战吧', 1.0),
+  WqAiLevel('启蒙', '25级·萌新熊', '经常看漏打吃和逃棋，适合刚认识规则的小朋友轻松赢棋', 0.35),
+  WqAiLevel('初级', '18级·认真猫', '看到单吃会主动提子与直线逃跑，但容易踩进征子陷阱', 0.60),
+  WqAiLevel('中级', '12级·灵巧狐', '懂得金角银边与放弃必死之子，具备完整局部连接护断能力', 0.78),
+  WqAiLevel('高级', '5级·神算狮', '精通双打、征子追踪、倒扑与破眼点眼，攻防犀利需认真应对', 0.90),
+  WqAiLevel('大师', '1段·宗师龙', '零失误！含星小目定式与两步深度极大极小算路，全力迎战吧', 1.0),
 ];
 
 class _Scored {

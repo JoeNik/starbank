@@ -593,34 +593,50 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     return _buildScaffold(context);
   }
 
+  /// 统一的页面返回逻辑：歌词态先回唱机态；唱机态再安全退出当前播放器页面
+  void _handlePageBack(BuildContext context) {
+    if (_showLyricsNotifier.value) {
+      _toggleLyricsView(false);
+      return;
+    }
+    Navigator.of(context).pop();
+  }
+
   Widget _buildScaffold(BuildContext context) {
-    return Scaffold(
-      backgroundColor: AppTheme.cream,
-      body: Stack(
-        fit: StackFit.expand,
-        children: [
-          const Positioned.fill(
-            child: ModuleBackgroundScene(
-              theme: ModuleBackgroundTheme.entertainment,
-            ),
-          ),
-          SafeArea(
-            child: Padding(
-              padding: EdgeInsets.fromLTRB(16.w, 6.h, 16.w, 10.h),
-              child: Column(
-                children: [
-                  _buildTopHeader(context),
-                  SizedBox(height: 6.h),
-                  // 中央舞台：预挂载保活双层 Stack，切换 0 卡顿！
-                  Expanded(child: _buildKeepAliveCenterStage()),
-                  SizedBox(height: 8.h),
-                  // 底部商业级人体工学操控舱
-                  _buildControlDeck(context),
-                ],
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        _handlePageBack(context);
+      },
+      child: Scaffold(
+        backgroundColor: AppTheme.cream,
+        body: Stack(
+          fit: StackFit.expand,
+          children: [
+            const Positioned.fill(
+              child: ModuleBackgroundScene(
+                theme: ModuleBackgroundTheme.entertainment,
               ),
             ),
-          ),
-        ],
+            SafeArea(
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(16.w, 6.h, 16.w, 10.h),
+                child: Column(
+                  children: [
+                    _buildTopHeader(context),
+                    SizedBox(height: 6.h),
+                    // 中央舞台：预挂载保活双层 Stack，切换 0 卡顿！
+                    Expanded(child: _buildKeepAliveCenterStage()),
+                    SizedBox(height: 8.h),
+                    // 底部商业级人体工学操控舱
+                    _buildControlDeck(context),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -635,7 +651,8 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
           size: 40.w,
           iconSize: 24.sp,
           bgColor: AppTheme.paperWhite,
-          onTap: () => Get.back(),
+          tooltip: '收起播放器',
+          onTap: () => Navigator.of(context).pop(),
         ),
         const Spacer(),
         ValueListenableBuilder<bool>(
@@ -752,31 +769,19 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
       final qualityLabel = ChkSzMusicService.qualityLabel(
           _controller.currentAudioQuality.value);
 
-      return GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onHorizontalDragEnd: (details) {
-          final v = details.primaryVelocity ?? 0;
-          if (v < -260) {
-            HapticFeedback.lightImpact();
-            _controller.playNext();
-          } else if (v > 260) {
-            HapticFeedback.lightImpact();
-            _controller.playPrevious();
-          }
-        },
-        child: LayoutBuilder(builder: (context, constraints) {
-          final availH = constraints.maxHeight;
-          final availW = constraints.maxWidth;
-          // 为底部迷你歌词胶囊预留空间
-          final showMiniLyric = availH > 220;
-          final stageH = showMiniLyric ? availH - 58 : availH;
-          final maxSide = math.min(availW, math.max(110.0, stageH - 22));
-          final sleeveSize = (maxSide * 0.78).clamp(100.0, 236.0);
-          final vinylSize = sleeveSize * 0.92;
+      return LayoutBuilder(builder: (context, constraints) {
+        final availH = constraints.maxHeight;
+        final availW = constraints.maxWidth;
+        // 为底部迷你歌词胶囊预留空间
+        final showMiniLyric = availH > 220;
+        final stageH = showMiniLyric ? availH - 58 : availH;
+        final maxSide = math.min(availW, math.max(110.0, stageH - 22));
+        final sleeveSize = (maxSide * 0.78).clamp(100.0, 236.0);
+        final vinylSize = sleeveSize * 0.92;
 
-          return Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
+        return Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
               // 主唱机与动态声波/音符粒子舞台
               SizedBox(
                 width: availW,
@@ -1077,8 +1082,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
                 ),
             ],
           );
-        }),
-      );
+        });
     });
   }
 
@@ -1886,7 +1890,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     showModalBottomSheet(
       context: context,
       backgroundColor: Colors.transparent,
-      builder: (context) {
+      builder: (sheetCtx) {
         return Container(
           margin: EdgeInsets.all(16.w),
           decoration: BoxDecoration(
@@ -1914,7 +1918,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
                     TextButton(
                       onPressed: () {
                         _controller.setSleepTimer(0);
-                        Get.back();
+                        Navigator.of(sheetCtx).pop();
                       },
                       child: const Text(
                         '取消定时',
@@ -1932,12 +1936,12 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
                 runSpacing: 10.h,
                 alignment: WrapAlignment.start,
                 children: [10, 15, 20, 30, 45, 60]
-                    .map((min) => _buildTimerChip(context, min))
+                    .map((min) => _buildTimerChip(sheetCtx, min))
                     .toList()
                   ..add(
                     BouncyTap(
                       onTap: () {
-                        Get.back();
+                        Navigator.of(sheetCtx).pop();
                         _showCustomTimerDialog(context);
                       },
                       child: Container(
@@ -1969,12 +1973,12 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     );
   }
 
-  Widget _buildTimerChip(BuildContext context, int min) {
+  Widget _buildTimerChip(BuildContext sheetCtx, int min) {
     final isSelected = _controller.sleepTimerMinutes.value == min;
     return BouncyTap(
       onTap: () {
         _controller.setSleepTimer(min);
-        Get.back();
+        Navigator.of(sheetCtx).pop();
         ToastUtils.showSuccess('音乐将在 $min 分钟后自动暂停', title: '定时设置');
       },
       child: Container(
@@ -1999,45 +2003,82 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
 
   void _showCustomTimerDialog(BuildContext context) {
     final TextEditingController inputCtrl = TextEditingController();
-    Get.defaultDialog(
-      title: '自定义睡眠定时',
-      titleStyle: TextStyle(
-        color: AppTheme.ink,
-        fontSize: 18.sp,
-        fontWeight: FontWeight.w900,
-      ),
-      contentPadding: EdgeInsets.all(20.w),
-      content: TextField(
-        controller: inputCtrl,
-        keyboardType: TextInputType.number,
-        autofocus: true,
-        style: const TextStyle(
-            color: AppTheme.ink, fontWeight: FontWeight.w800),
-        decoration: InputDecoration(
-          hintText: '输入分钟数 (如 25)',
-          suffixText: '分钟',
-          border: OutlineInputBorder(borderRadius: BorderRadius.circular(14.r)),
-          filled: true,
-          fillColor: AppTheme.paperWhite,
-        ),
-      ),
-      confirm: MemphisButton(
-        text: '确定开启',
-        color: AppTheme.tomato,
-        textColor: AppTheme.paperWhite,
-        onTap: () {
-          final int? min = int.tryParse(inputCtrl.text);
-          if (min != null && min > 0) {
-            _controller.setSleepTimer(min);
-            Get.back();
-            ToastUtils.showSuccess('音乐将在 $min 分钟后暂停', title: '定时设置');
-          } else {
-            ToastUtils.showError('请输入有效的分钟数', title: '输入错误');
-          }
-        },
-      ),
-      radius: 20.r,
-      backgroundColor: AppTheme.cream,
+    showDialog(
+      context: context,
+      builder: (dlgCtx) {
+        return Dialog(
+          backgroundColor: AppTheme.cream,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20.r),
+          ),
+          child: Padding(
+            padding: EdgeInsets.all(20.w),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  '自定义睡眠定时',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: AppTheme.ink,
+                    fontSize: 18.sp,
+                    fontWeight: FontWeight.w900,
+                  ),
+                ),
+                SizedBox(height: 14.h),
+                TextField(
+                  controller: inputCtrl,
+                  keyboardType: TextInputType.number,
+                  autofocus: true,
+                  style: const TextStyle(
+                      color: AppTheme.ink, fontWeight: FontWeight.w800),
+                  decoration: InputDecoration(
+                    hintText: '输入分钟数 (如 25)',
+                    suffixText: '分钟',
+                    border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(14.r)),
+                    filled: true,
+                    fillColor: AppTheme.paperWhite,
+                  ),
+                ),
+                SizedBox(height: 16.h),
+                Row(
+                  children: [
+                    Expanded(
+                      child: MemphisButton(
+                        text: '取消',
+                        color: AppTheme.paperWhite,
+                        textColor: AppTheme.ink,
+                        onTap: () => Navigator.of(dlgCtx).pop(),
+                      ),
+                    ),
+                    SizedBox(width: 10.w),
+                    Expanded(
+                      child: MemphisButton(
+                        text: '确定开启',
+                        color: AppTheme.tomato,
+                        textColor: AppTheme.paperWhite,
+                        onTap: () {
+                          final int? min = int.tryParse(inputCtrl.text);
+                          if (min != null && min > 0) {
+                            _controller.setSleepTimer(min);
+                            Navigator.of(dlgCtx).pop();
+                            ToastUtils.showSuccess('音乐将在 $min 分钟后暂停',
+                                title: '定时设置');
+                          } else {
+                            ToastUtils.showError('请输入有效的分钟数', title: '输入错误');
+                          }
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 }

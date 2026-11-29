@@ -701,10 +701,10 @@ class _WeiqiPuzzlePageState extends State<WeiqiPuzzlePage> {
             ),
             SizedBox(height: 4.h),
 
-            // 棋盘
+            // 棋盘（收紧左右留白至 4.w，增大棋盘操作面积）
             Expanded(
               child: Padding(
-                padding: EdgeInsets.fromLTRB(14.w, 2.h, 14.w, 6.h),
+                padding: EdgeInsets.fromLTRB(4.w, 2.h, 4.w, 4.h),
                 child: Obx(() => WeiqiBoardView(
                       controller: _boardCtrl,
                       stones: _game.s,

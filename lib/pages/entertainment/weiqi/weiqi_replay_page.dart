@@ -492,10 +492,10 @@ class _WeiqiReplayPageState extends State<WeiqiReplayPage> {
               ),
             ),
 
-            // 棋盘视图
+            // 棋盘视图（收紧左右留白至 4，放大棋盘）
             Expanded(
               child: Padding(
-                padding: const EdgeInsets.fromLTRB(14, 6, 14, 6),
+                padding: const EdgeInsets.fromLTRB(4, 4, 4, 4),
                 child: WeiqiBoardView(
                   n: _n,
                   stones: _game.s,

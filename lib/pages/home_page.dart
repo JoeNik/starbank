@@ -285,72 +285,124 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  /// 统一的快捷加/扣星防误触二次确认弹窗并执行记录
+  Future<void> _confirmAndHandleQuickAction(
+    UserController controller,
+    ActionItem action,
+    AppModeController modeController,
+  ) async {
+    if (modeController.isChildMode) {
+      Get.snackbar('👀 只能看哦', '让爸爸妈妈来记录吧~');
+      return;
+    }
+
+    final isPositive = action.value >= 0;
+    final emoji = action.iconName.isNotEmpty ? action.iconName : (isPositive ? '⭐' : '🔔');
+    final deltaText = '${isPositive ? '+' : ''}${action.value} 颗星星';
+    final badgeBg = isPositive ? AppTheme.teal : AppTheme.tomato;
+
+    final confirm = await showDialog<bool>(
+      context: context,
+      barrierColor: AppTheme.ink.withValues(alpha: 0.35),
+      builder: (dlgCtx) => Dialog(
+        backgroundColor: AppTheme.cream,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(26.r),
+        ),
+        child: Padding(
+          padding: EdgeInsets.all(20.w),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 58.w,
+                height: 58.w,
+                decoration: BoxDecoration(
+                  color: isPositive ? AppTheme.yellowSoft : AppTheme.tomatoSoft,
+                  shape: BoxShape.circle,
+                  boxShadow: AppTheme.paperShadow(h: 5.0),
+                ),
+                alignment: Alignment.center,
+                child: Text(emoji, style: TextStyle(fontSize: 30.sp)),
+              ),
+              SizedBox(height: 12.h),
+              Text(
+                isPositive ? '确认奖励星星？' : '确认扣除星星？',
+                style: TextStyle(
+                  fontSize: 18.sp,
+                  fontWeight: FontWeight.w900,
+                  color: AppTheme.ink,
+                ),
+              ),
+              SizedBox(height: 6.h),
+              Text(
+                '确定要记录「${action.name}」吗？',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 13.5.sp,
+                  fontWeight: FontWeight.w800,
+                  color: AppTheme.textSub,
+                ),
+              ),
+              SizedBox(height: 12.h),
+              Container(
+                padding: EdgeInsets.symmetric(horizontal: 16.w, vertical: 6.h),
+                decoration: BoxDecoration(
+                  color: badgeBg,
+                  borderRadius: BorderRadius.circular(999),
+                  boxShadow: AppTheme.paperShadow(h: 4.0),
+                ),
+                child: Text(
+                  deltaText,
+                  style: TextStyle(
+                    fontSize: 16.sp,
+                    fontWeight: FontWeight.w900,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+              SizedBox(height: 18.h),
+              Row(
+                children: [
+                  Expanded(
+                    child: MemphisButton(
+                      text: '取消',
+                      color: AppTheme.paperWhite,
+                      textColor: AppTheme.ink,
+                      borderRadius: 14.r,
+                      onTap: () => Navigator.of(dlgCtx).pop(false),
+                    ),
+                  ),
+                  SizedBox(width: 12.w),
+                  Expanded(
+                    child: MemphisButton(
+                      text: isPositive ? '✓ 确认加星' : '✓ 确认扣星',
+                      color: badgeBg,
+                      textColor: Colors.white,
+                      borderRadius: 14.r,
+                      onTap: () => Navigator.of(dlgCtx).pop(true),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    if (confirm == true) {
+      HapticFeedback.mediumImpact();
+      _handleQuickAction(controller, action);
+    }
+  }
+
   Widget _buildQuickActionCard(UserController controller, ActionItem action,
       AppModeController modeController, _TileTint tint) {
     final isPositive = action.value > 0;
     final doneToday = _isDoneToday(controller, action.name);
     return BouncyTap(
-      onTap: () async {
-        if (modeController.isChildMode) {
-          Get.snackbar('👀 只能看哦', '让爸爸妈妈来记录吧~');
-          return;
-        }
-
-        // 添加二次确认
-        final confirm = await showDialog<bool>(
-          context: context,
-          builder: (context) => AlertDialog(
-            title: Row(
-              children: [
-                Text(action.iconName.isNotEmpty ? action.iconName : "📝"),
-                SizedBox(width: 8.w),
-                const Text('确认记录'),
-              ],
-            ),
-            content: Text.rich(
-              TextSpan(
-                children: [
-                  const TextSpan(text: '确定要记录 '),
-                  TextSpan(
-                    text: action.name,
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      color: AppTheme.primary,
-                    ),
-                  ),
-                  const TextSpan(text: ' 吗？\n\n'),
-                  TextSpan(
-                    text: '${action.value > 0 ? '+' : ''}${action.value} 星星',
-                    style: TextStyle(
-                      fontSize: 18.sp,
-                      fontWeight: FontWeight.bold,
-                      color: action.value > 0 ? Colors.orange : Colors.blue,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(context).pop(false),
-                child: const Text('取消', style: TextStyle(color: Colors.grey)),
-              ),
-              ElevatedButton(
-                onPressed: () => Navigator.of(context).pop(true),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: AppTheme.primary,
-                  foregroundColor: Colors.white,
-                ),
-                child: const Text('确定'),
-              ),
-            ],
-          ),
-        );
-
-        if (confirm == true) {
-          _handleQuickAction(controller, action);
-        }
-      },
+      onTap: () => _confirmAndHandleQuickAction(controller, action, modeController),
       child: Stack(
         children: [
           Container(
@@ -1737,15 +1789,8 @@ class _HomePageState extends State<HomePage> {
                   final done = _isDoneToday(controller, act.name);
                   final tint = _actionTints[idx % _actionTints.length];
                   return BouncyTap(
-                    onTap: () {
-                      if (modeController.isChildMode) {
-                        Get.snackbar('👀 只能看哦', '请爸爸妈妈帮忙点亮今日习惯吧~');
-                        return;
-                      }
-                      HapticFeedback.lightImpact();
-                      _updateStarsWithFx(
-                          controller, act.value.toInt(), act.name);
-                    },
+                    onTap: () => _confirmAndHandleQuickAction(
+                        controller, act, modeController),
                     child: Container(
                       padding:
                           EdgeInsets.symmetric(horizontal: 11.w, vertical: 7.h),

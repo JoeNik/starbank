@@ -628,21 +628,58 @@ class _MusicHomePageState extends State<MusicHomePage> {
     );
   }
 
+  /// 音乐首页统一分层返回逻辑：
+  /// 1) 处于搜索态时先清空搜索并回到音乐主页；
+  /// 2) 处于「歌单 / 最爱 / 记录」子 Tab 时先切回「发现」Tab；
+  /// 3) 已经在首页发现态时才返回一级页面「娱乐乐园」。
+  void _handleHomeBack(BuildContext context) {
+    if (_searchController.text.isNotEmpty || _searchResults.isNotEmpty) {
+      FocusScope.of(context).unfocus();
+      _searchController.clear();
+      _searchResults.clear();
+      setState(() {});
+      return;
+    }
+    if (_activeHubTab.value != 0) {
+      _activeHubTab.value = 0;
+      return;
+    }
+    Navigator.of(context).pop();
+  }
+
   Widget _buildHomePage(BuildContext context) {
-    return Scaffold(
-      backgroundColor: AppTheme.cream,
-      appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        title: Text(
-          '音乐乐园',
-          style: TextStyle(
-            fontSize: 21.sp,
-            fontWeight: FontWeight.w900,
-            color: AppTheme.ink,
-            letterSpacing: 0.5,
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        _handleHomeBack(context);
+      },
+      child: Scaffold(
+        backgroundColor: AppTheme.cream,
+        appBar: AppBar(
+          backgroundColor: Colors.transparent,
+          elevation: 0,
+          leading: Padding(
+            padding: EdgeInsets.only(left: 12.w),
+            child: Center(
+              child: MemphisIconButton(
+                icon: Icons.arrow_back_ios_new_rounded,
+                size: 36.w,
+                iconSize: 18.sp,
+                tooltip: '返回',
+                onTap: () => _handleHomeBack(context),
+              ),
+            ),
           ),
-        ),
+          title: Text(
+            '音乐乐园',
+            style: TextStyle(
+              fontSize: 21.sp,
+              fontWeight: FontWeight.w900,
+              color: AppTheme.ink,
+              letterSpacing: 0.5,
+            ),
+          ),
         actions: [
           Padding(
             padding: EdgeInsets.only(right: 12.w),
@@ -859,8 +896,9 @@ class _MusicHomePageState extends State<MusicHomePage> {
                           TextButton.icon(
                             onPressed: () {
                               final info = _activeSourceDebugInfo();
-                              Get.dialog(
-                                AlertDialog(
+                              showDialog(
+                                context: context,
+                                builder: (dlgCtx) => AlertDialog(
                                   title: const Text('搜索调试信息'),
                                   content: SingleChildScrollView(
                                     child: SelectableText(
@@ -873,7 +911,8 @@ class _MusicHomePageState extends State<MusicHomePage> {
                                   ),
                                   actions: [
                                     TextButton(
-                                      onPressed: () => Get.back(),
+                                      onPressed: () =>
+                                          Navigator.of(dlgCtx).pop(),
                                       child: const Text('关闭'),
                                     ),
                                   ],
@@ -978,6 +1017,7 @@ class _MusicHomePageState extends State<MusicHomePage> {
         ),
       ),
         ],
+      ),
       ),
     );
   }
