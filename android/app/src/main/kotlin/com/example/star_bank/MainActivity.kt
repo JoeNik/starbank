@@ -95,6 +95,17 @@ class MainActivity : AudioServiceActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        // 设备基础信息通道（用于按 CPU ABI 匹配分包更新）
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            DEVICE_INFO_CHANNEL,
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "supportedAbis" -> result.success(android.os.Build.SUPPORTED_ABIS.toList())
+                else -> result.notImplemented()
+            }
+        }
     }
 
     /// 把字节保存到公共下载目录 Download/<subDir>,返回实际落盘文件名。
@@ -186,5 +197,6 @@ class MainActivity : AudioServiceActivity() {
         private const val BACKGROUND_NETWORK_CHANNEL = "star_bank/background_network_service"
         private const val ALIYUN_OAUTH_CHANNEL = "star_bank/aliyun_oauth"
         private const val PUBLIC_STORAGE_CHANNEL = "star_bank/public_storage"
+        private const val DEVICE_INFO_CHANNEL = "star_bank/device_info"
     }
 }

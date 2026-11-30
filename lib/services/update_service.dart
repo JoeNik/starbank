@@ -3,6 +3,7 @@ import '../utils/remote_json.dart';
 import 'dart:io';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
@@ -32,7 +33,10 @@ class ReleaseInfo {
     required this.publishedAt,
   });
 
-  factory ReleaseInfo.fromJson(Map<String, dynamic> json) {
+  factory ReleaseInfo.fromJson(
+    Map<String, dynamic> json, {
+    List<String> preferredAbis = const [],
+  }) {
     // 从 tag_name 提取版本号 (v1.2.0-xxx -> 1.2.0)
     final tagName = asNonEmptyString(json['tag_name']) ?? '';
     String version = tagName;
@@ -54,18 +58,23 @@ class ReleaseInfo {
 
     debugPrint('UpdateService: tagName=$tagName, version=$version');
 
-    // 查找 APK 下载链接
-    String downloadUrl = '';
+    // 查找最匹配的 APK 下载链接（兼容分包与单包历史 Release）
+    final apkAssets = <({String name, String url})>[];
     final assets = asJsonList(json['assets']) ?? const [];
     for (final asset in assets) {
       final assetMap = asJsonMap(asset);
       if (assetMap == null) continue;
       final name = asNonEmptyString(assetMap['name']) ?? '';
-      if (name.endsWith('.apk')) {
-        downloadUrl = asNonEmptyString(assetMap['browser_download_url']) ?? '';
-        break;
+      final url = asNonEmptyString(assetMap['browser_download_url']) ?? '';
+      if (name.toLowerCase().endsWith('.apk') && url.isNotEmpty) {
+        apkAssets.add((name: name, url: url));
       }
     }
+
+    final downloadUrl = selectPreferredApkUrl(
+      apkAssets,
+      preferredAbis: preferredAbis,
+    );
 
     return ReleaseInfo(
       tagName: tagName,
@@ -78,10 +87,49 @@ class ReleaseInfo {
           DateTime.now(),
     );
   }
+
+  /// 根据设备支持的 ABI 列表从 Release 产物中挑选最匹配的 APK 链接。
+  static String selectPreferredApkUrl(
+    List<({String name, String url})> apkAssets, {
+    List<String> preferredAbis = const [],
+  }) {
+    if (apkAssets.isEmpty) return '';
+    if (apkAssets.length == 1) return apkAssets.first.url;
+
+    // 1. 按设备支持的 ABI 优先级匹配分包文件名
+    for (final abi in preferredAbis) {
+      final lowerAbi = abi.toLowerCase();
+      for (final asset in apkAssets) {
+        if (asset.name.toLowerCase().contains(lowerAbi)) {
+          return asset.url;
+        }
+      }
+    }
+
+    // 2. 若未匹配到具体 ABI，优先通用包（不含常见 ABI 标识）
+    const knownAbis = ['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86'];
+    for (final asset in apkAssets) {
+      final lowerName = asset.name.toLowerCase();
+      final isAbiSpecific = knownAbis.any(lowerName.contains);
+      if (!isAbiSpecific) {
+        return asset.url;
+      }
+    }
+
+    // 3. 默认优先 arm64-v8a，再兜底第一个 APK
+    for (final asset in apkAssets) {
+      if (asset.name.toLowerCase().contains('arm64-v8a')) {
+        return asset.url;
+      }
+    }
+    return apkAssets.first.url;
+  }
 }
 
 /// UpdateService
 class UpdateService extends GetxService {
+  static const MethodChannel _deviceInfoChannel =
+      MethodChannel('star_bank/device_info');
   // GitHub 仓库信息
   static const String owner = 'JoeNik';
   static const String repo = 'starbank';
@@ -102,6 +150,24 @@ class UpdateService extends GetxService {
 
   // Settings box
   Box? _settingsBox;
+  List<String>? _cachedSupportedAbis;
+
+  Future<List<String>> _getSupportedAbis() async {
+    if (_cachedSupportedAbis != null) return _cachedSupportedAbis!;
+    if (!Platform.isAndroid) {
+      _cachedSupportedAbis = const [];
+      return _cachedSupportedAbis!;
+    }
+    try {
+      final list =
+          await _deviceInfoChannel.invokeListMethod<String>('supportedAbis');
+      _cachedSupportedAbis = list ?? const [];
+    } catch (e) {
+      debugPrint('读取设备 ABI 失败: $e');
+      _cachedSupportedAbis = const [];
+    }
+    return _cachedSupportedAbis!;
+  }
 
   @override
   void onInit() {
@@ -141,7 +207,11 @@ class UpdateService extends GetxService {
           }
           return false;
         }
-        final release = ReleaseInfo.fromJson(json);
+        final preferredAbis = await _getSupportedAbis();
+        final release = ReleaseInfo.fromJson(
+          json,
+          preferredAbis: preferredAbis,
+        );
         latestRelease.value = release;
 
         // 比较版本号

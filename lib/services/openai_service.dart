@@ -96,7 +96,7 @@ class OpenAIService extends GetxService {
   /// 测试连接并获取模型列表
   Future<List<String>> fetchModels(String baseUrl, String apiKey) async {
     try {
-      final uri = Uri.parse('$baseUrl/v1/models');
+      final uri = buildOpenAiEndpointUri(baseUrl, '/v1/models');
       final operationId =
           'openai_models_${DateTime.now().microsecondsSinceEpoch}_${_backgroundRequestSeq++}';
       final response = await AndroidBackgroundNetworkService.protect(
@@ -157,7 +157,7 @@ class OpenAIService extends GetxService {
     ];
 
     try {
-      final uri = Uri.parse('${cfg.baseUrl}/v1/chat/completions');
+      final uri = buildOpenAiEndpointUri(cfg.baseUrl, '/v1/chat/completions');
       final headers = {
         'Authorization': 'Bearer ${cfg.apiKey}',
         'Content-Type': 'application/json',
@@ -291,7 +291,7 @@ class OpenAIService extends GetxService {
     final bool webSearchEnabled = enableWebSearch ?? cfg.enableWebSearch;
 
     try {
-      final uri = Uri.parse('${cfg.baseUrl}/v1/chat/completions');
+      final uri = buildOpenAiEndpointUri(cfg.baseUrl, '/v1/chat/completions');
       final headers = {
         'Authorization': 'Bearer ${cfg.apiKey}',
         'Content-Type': 'application/json',
@@ -417,7 +417,7 @@ class OpenAIService extends GetxService {
     }
 
     try {
-      final uri = Uri.parse('${cfg.baseUrl}/v1/chat/completions');
+      final uri = buildOpenAiEndpointUri(cfg.baseUrl, '/v1/chat/completions');
       final requestBody = {
         'model': model ??
             (cfg.selectedModel.isNotEmpty ? cfg.selectedModel : 'gpt-4o-mini'),
@@ -708,7 +708,74 @@ class OpenAIService extends GetxService {
     }
   }
 
+  /// 判断模型名是否为常见生图模型
+  static bool isImageModelName(String modelName) {
+    final lower = modelName.toLowerCase();
+    return lower.contains('gpt-image') ||
+        lower.contains('image-2.') ||
+        lower.contains('image2.') ||
+        lower.contains('dall-e') ||
+        lower.contains('imagen') ||
+        lower.contains('grok-imagine') ||
+        lower.contains('flux') ||
+        lower.contains('stable-diffusion') ||
+        lower.contains('nano-banana') ||
+        lower.contains('seedream') ||
+        lower.contains('jimeng') ||
+        lower.contains('midjourney') ||
+        lower.endsWith('-image') ||
+        lower.contains('-image-');
+  }
+
+  /// 从可用模型列表中挑选推荐的生图模型
+  static String? pickRecommendedImageModel(List<String> models) {
+    if (models.isEmpty) return null;
+    const priorityPatterns = [
+      'gpt-image-2.6',
+      'gpt-image-2.5',
+      'gpt-image',
+      'dall-e-3',
+      'dall-e',
+    ];
+    for (final pattern in priorityPatterns) {
+      final hit = models.firstWhereOrNull(
+        (m) => m.toLowerCase().contains(pattern),
+      );
+      if (hit != null) return hit;
+    }
+    return models.firstWhereOrNull(isImageModelName) ?? models.first;
+  }
+
+  /// 是否优先使用流式 Chat 接口生图（如 grok-imagine / flux / stable-diffusion）
+  bool _shouldPreferStreamChatImageApi(String modelName) {
+    final lower = modelName.toLowerCase();
+    return lower.contains('grok-imagine') ||
+        lower.contains('flux') ||
+        lower.contains('stable-diffusion');
+  }
+
+  /// 是否优先使用非流式 Chat 多模态接口生图（如 gemini-*-image / nano-banana）
+  bool _shouldPreferChatImageApi(String modelName) {
+    final lower = modelName.toLowerCase();
+    return (lower.contains('gemini') && !lower.contains('imagen')) ||
+        lower.contains('nano-banana');
+  }
+
+  /// 是否应尝试跨端点回退（避免对鉴权失败/限流等明确错误做无意义重试）
+  bool _shouldFallbackImageEndpoint(Object error) {
+    if (error is _ImageApiHttpException) {
+      const noRetryStatuses = {401, 403, 429};
+      return !noRetryStatuses.contains(error.statusCode);
+    }
+    return error is FormatException ||
+        error.toString().contains('未能从响应中提取到图片');
+  }
+
   /// 生成图片(多张)
+  ///
+  /// 兼容标准 OpenAI `/v1/images/generations`（含 `dall-e-*`、`gpt-image-1/2/2.5/2.6`）、
+  /// `/v1/chat/completions` 多模态或 Markdown 图片返回、以及 SSE 流式生图接口，
+  /// 并在主端点不匹配时自动进行安全的端点回退。
   Future<List<String>> generateImages({
     required String prompt,
     int n = 1,
@@ -720,200 +787,249 @@ class OpenAIService extends GetxService {
       throw Exception('未配置 OpenAI');
     }
 
-    final modelName = model ??
-        (cfg.selectedModel.isNotEmpty ? cfg.selectedModel : 'dall-e-3');
+    final targetCount = n < 1 ? 1 : n;
+    final modelName = (model != null && model.trim().isNotEmpty)
+        ? model.trim()
+        : (cfg.selectedModel.trim().isNotEmpty
+            ? cfg.selectedModel.trim()
+            : 'dall-e-3');
 
-    // 检测是否需要使用流式API
-    // grok-imagine 等模型使用流式API
-    final useStreamApi = modelName.toLowerCase().contains('grok-imagine') ||
-        modelName.toLowerCase().contains('flux') ||
-        modelName.toLowerCase().contains('stable-diffusion');
-
-    if (useStreamApi) {
-      debugPrint('🔄 检测到流式图片生成模型，使用流式API');
-      return generateImagesStream(
-        prompt: prompt,
-        n: n,
-        config: config,
-        model: model,
-      );
+    if (_shouldPreferStreamChatImageApi(modelName)) {
+      debugPrint('🔄 检测到流式图片生成模型 ($modelName)，优先使用流式 Chat 接口');
+      try {
+        return await generateImagesStream(
+          prompt: prompt,
+          n: targetCount,
+          config: cfg,
+          model: modelName,
+        );
+      } catch (e) {
+        if (!_shouldFallbackImageEndpoint(e)) rethrow;
+        debugPrint('⚠️ 流式 Chat 生图失败，回退至标准 Images 接口: $e');
+        return _generateImagesViaImagesEndpoint(
+          prompt,
+          targetCount,
+          cfg,
+          modelName,
+        );
+      }
     }
 
-    // 使用传统的OpenAI图片生成API
-    return _generateImagesWithOpenAI(prompt, n, cfg, model);
+    if (_shouldPreferChatImageApi(modelName)) {
+      debugPrint('💬 检测到多模态 Chat 生图模型 ($modelName)，优先使用 Chat 接口');
+      try {
+        return await _generateImagesViaChatEndpoint(
+          prompt,
+          targetCount,
+          cfg,
+          modelName,
+        );
+      } catch (e) {
+        if (!_shouldFallbackImageEndpoint(e)) rethrow;
+        debugPrint('⚠️ Chat 接口生图失败，回退至标准 Images 接口: $e');
+        return _generateImagesViaImagesEndpoint(
+          prompt,
+          targetCount,
+          cfg,
+          modelName,
+        );
+      }
+    }
+
+    // 标准生图模型（含 gpt-image-2.5 / gpt-image-2.6 / dall-e 等）：
+    // 优先请求标准 /v1/images/generations，不兼容时回退到 /v1/chat/completions
+    try {
+      return await _generateImagesViaImagesEndpoint(
+        prompt,
+        targetCount,
+        cfg,
+        modelName,
+      );
+    } catch (e) {
+      if (!_shouldFallbackImageEndpoint(e)) rethrow;
+      debugPrint('⚠️ 标准 Images 接口失败，尝试兼容 Chat 接口 ($modelName): $e');
+      try {
+        return await _generateImagesViaChatEndpoint(
+          prompt,
+          targetCount,
+          cfg,
+          modelName,
+        );
+      } catch (chatErr) {
+        if (!_shouldFallbackImageEndpoint(chatErr)) rethrow;
+        debugPrint('⚠️ 非流式 Chat 生图失败，尝试流式 Chat 接口 ($modelName): $chatErr');
+        return generateImagesStream(
+          prompt: prompt,
+          n: targetCount,
+          config: cfg,
+          model: modelName,
+        );
+      }
+    }
   }
 
-  /// 内部方法: 使用 OpenAI API 生成图片
-  Future<List<String>> _generateImagesWithOpenAI(
+  /// 调用标准 `/v1/images/generations` 接口生图（兼容 dall-e、gpt-image-2.5/2.6 等）
+  Future<List<String>> _generateImagesViaImagesEndpoint(
     String prompt,
     int n,
     OpenAIConfig cfg,
-    String? model,
+    String modelName,
   ) async {
-    try {
-      // 使用 chat/completions 接口而非 images/generations
-      // 某些 API 提供商(如 grok-imagine)通过此接口生成图片
-      final uri = Uri.parse('${cfg.baseUrl}/v1/chat/completions');
-      final modelName = model ??
-          (cfg.selectedModel.isNotEmpty ? cfg.selectedModel : 'dall-e-3');
+    final uri = buildOpenAiEndpointUri(cfg.baseUrl, '/v1/images/generations');
+    final isDallE3 = modelName.toLowerCase().contains('dall-e-3');
 
-      debugPrint('🎨 ========== 图片生成请求 ==========');
-      debugPrint('📍 API 地址: $uri');
-      debugPrint('🤖 模型: $modelName');
-      debugPrint('📝 提示词: $prompt');
-      debugPrint('🔢 数量: $n');
+    debugPrint('🎨 ========== 标准生图请求 (images/generations) ==========');
+    debugPrint('📍 API 地址: $uri');
+    debugPrint('🤖 模型: $modelName | 数量: $n');
 
-      // DALL-E 3 不支持 n > 1,需要循环调用
-      final isDallE3 = modelName.toLowerCase().contains('dall-e-3');
+    Future<List<String>> requestBatch(int batchN) async {
+      final requestBody = <String, dynamic>{
+        'model': modelName,
+        'prompt': prompt,
+        'n': batchN,
+      };
 
-      if (isDallE3 && n > 1) {
-        debugPrint('⚠️ DALL-E 3 不支持 n>1,将循环生成 $n 张图片');
-        final List<String> allUrls = [];
+      final response = await _postWithBackgroundKeepAlive(
+        uri,
+        headers: {
+          'Authorization': 'Bearer ${cfg.apiKey}',
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode(requestBody),
+        timeout: const Duration(seconds: 300),
+        text: '正在生成图片',
+      );
 
-        for (int i = 0; i < n; i++) {
-          debugPrint('🎨 [${i + 1}/$n] 开始生成...');
+      debugPrint('📥 响应状态码: ${response.statusCode}, 字节数: ${response.bodyBytes.length}');
 
-          final requestBody = {
-            'messages': [
-              {
-                'role': 'user',
-                'content': '生成图片：$prompt',
-              }
-            ],
-            'model': modelName,
-            'stream': false,
-          };
+      if (response.statusCode != 200) {
+        final errorBody = utf8.decode(response.bodyBytes, allowMalformed: true);
+        final errorMsg = openAiErrorMessage(errorBody, response.statusCode);
+        debugPrint('❌ 标准生图错误响应: $errorMsg');
+        throw _ImageApiHttpException(response.statusCode, errorMsg);
+      }
 
-          debugPrint('📤 请求体: ${jsonEncode(requestBody)}');
+      final responseText = utf8.decode(response.bodyBytes);
+      final data = _parseResponseBody(responseText);
+      final urls = extractGeneratedImageUrls(data);
+      if (urls.isEmpty) {
+        throw const FormatException('图片响应中未找到有效图片数据');
+      }
+      return urls;
+    }
 
-          final response = await _postWithBackgroundKeepAlive(
-            uri,
-            headers: {
-              'Authorization': 'Bearer ${cfg.apiKey}',
-              'Content-Type': 'application/json',
-            },
-            body: jsonEncode(requestBody),
-            timeout: const Duration(seconds: 300),
-            text: '正在生成图片',
-          );
-
-          debugPrint('📥 响应状态码: ${response.statusCode}');
-          debugPrint('📥 响应头: ${response.headers}');
-
-          if (response.statusCode == 200) {
-            final responseText = utf8.decode(response.bodyBytes);
-            debugPrint('📥 响应体: $responseText');
-
-            final data = tryDecodeJsonObject(responseText);
-            if (data == null) {
-              throw Exception('图片响应为空或不是合法 JSON');
-            }
-            final urls = extractImagePayloadUrls(data);
-            final url = urls.first;
-            if (url.startsWith('data:image')) {
-              debugPrint('✅ [${i + 1}/$n] 成功获取 Base64 图片');
-            } else {
-              debugPrint('✅ [${i + 1}/$n] 成功获取图片 URL: $url');
-            }
-            allUrls.add(url);
-
-            if (i < n - 1) {
-              await Future.delayed(const Duration(milliseconds: 500));
-            }
-          } else {
-            final errorBody = utf8.decode(response.bodyBytes);
-            debugPrint('❌ 错误响应体: $errorBody');
-
-            Map<String, dynamic> error;
-            try {
-              error = jsonDecode(errorBody);
-            } catch (_) {
-              error = {
-                'error': {
-                  'message': 'HTTP ${response.statusCode}: $errorBody',
-                  'type': 'http_error',
-                }
-              };
-            }
-
-            final errorMsg = error['error']?['message'] ??
-                error['message'] ??
-                'HTTP ${response.statusCode}: $errorBody';
-            throw Exception('生成第 ${i + 1} 张图片失败: $errorMsg');
-          }
-        }
-
-        debugPrint('🎉 成功生成 ${allUrls.length} 张图片');
-        return allUrls;
-      } else {
-        // DALL-E 2 或单张图片: 直接调用
-        final requestBody = {
-          'messages': [
-            {
-              'role': 'user',
-              'content': '生成图片：$prompt',
-            }
-          ],
-          'model': modelName,
-          'stream': false,
-        };
-
-        debugPrint('📤 请求体: ${jsonEncode(requestBody)}');
-
-        final response = await _postWithBackgroundKeepAlive(
-          uri,
-          headers: {
-            'Authorization': 'Bearer ${cfg.apiKey}',
-            'Content-Type': 'application/json',
-          },
-          body: jsonEncode(requestBody),
-          timeout: const Duration(seconds: 300),
-          text: '正在生成图片',
-        );
-
-        debugPrint('📥 响应状态码: ${response.statusCode}');
-        debugPrint('📥 响应头: ${response.headers}');
-
-        if (response.statusCode == 200) {
-          final responseText = utf8.decode(response.bodyBytes);
-          debugPrint('📥 响应体: $responseText');
-
-          final data = tryDecodeJsonObject(responseText);
-          if (data == null) {
-            throw Exception('图片响应为空或不是合法 JSON');
-          }
-          final urls = extractImagePayloadUrls(data);
-
-          debugPrint('🎉 成功生成 ${urls.length} 张图片');
-          return urls;
-        } else {
-          final errorBody = utf8.decode(response.bodyBytes);
-          debugPrint('❌ 错误响应体: $errorBody');
-
-          Map<String, dynamic> error;
-          try {
-            error = jsonDecode(errorBody);
-          } catch (_) {
-            error = {
-              'error': {
-                'message': 'HTTP ${response.statusCode}: $errorBody',
-                'type': 'http_error',
-              }
-            };
-          }
-
-          final errorMsg = error['error']?['message'] ??
-              error['message'] ??
-              'HTTP ${response.statusCode}: $errorBody';
-          throw Exception('生成图片失败: $errorMsg');
+    // DALL-E 3 明确不支持 n > 1，直接逐张请求
+    if (isDallE3 && n > 1) {
+      debugPrint('⚠️ DALL-E 3 不支持 n>1，将循环生成 $n 张图片');
+      final allUrls = <String>[];
+      for (int i = 0; i < n; i++) {
+        allUrls.addAll(await requestBatch(1));
+        if (i < n - 1) {
+          await Future.delayed(const Duration(milliseconds: 500));
         }
       }
-    } catch (e, stackTrace) {
-      debugPrint('❌ ========== 图片生成失败 ==========');
-      debugPrint('错误: $e');
-      debugPrint('堆栈: $stackTrace');
+      return allUrls;
+    }
+
+    if (n == 1) {
+      return requestBatch(1);
+    }
+
+    // 多张请求：优先尝试单次 n=n；若上游只支持 n=1（报错 400/422 或返回数量不足），补齐至 n 张
+    try {
+      final results = <String>[];
+      final initial = await requestBatch(n);
+      results.addAll(initial);
+      while (results.length < n) {
+        await Future.delayed(const Duration(milliseconds: 500));
+        final extra = await requestBatch(1);
+        results.addAll(extra);
+      }
+      return results.take(n).toList();
+    } on _ImageApiHttpException catch (e) {
+      if (e.statusCode == 400 || e.statusCode == 422) {
+        debugPrint('⚠️ 上游对 n=$n 返回 ${e.statusCode}，降级为逐张循环生成');
+        final allUrls = <String>[];
+        for (int i = 0; i < n; i++) {
+          allUrls.addAll(await requestBatch(1));
+          if (i < n - 1) {
+            await Future.delayed(const Duration(milliseconds: 500));
+          }
+        }
+        return allUrls;
+      }
       rethrow;
     }
+  }
+
+  /// 调用 `/v1/chat/completions` 接口生图（兼容非流式与中转多模态格式）
+  Future<List<String>> _generateImagesViaChatEndpoint(
+    String prompt,
+    int n,
+    OpenAIConfig cfg,
+    String modelName,
+  ) async {
+    final uri = buildOpenAiEndpointUri(cfg.baseUrl, '/v1/chat/completions');
+    debugPrint('🎨 ========== Chat 生图请求 (chat/completions) ==========');
+    debugPrint('📍 API 地址: $uri');
+    debugPrint('🤖 模型: $modelName | 数量: $n');
+
+    Future<List<String>> requestSingle() async {
+      final requestBody = {
+        'model': modelName,
+        'messages': [
+          {
+            'role': 'user',
+            'content': '生成图片：$prompt',
+          }
+        ],
+        'stream': false,
+      };
+
+      final response = await _postWithBackgroundKeepAlive(
+        uri,
+        headers: {
+          'Authorization': 'Bearer ${cfg.apiKey}',
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode(requestBody),
+        timeout: const Duration(seconds: 300),
+        text: '正在生成图片',
+      );
+
+      debugPrint('📥 响应状态码: ${response.statusCode}, 字节数: ${response.bodyBytes.length}');
+
+      if (response.statusCode != 200) {
+        final errorBody = utf8.decode(response.bodyBytes, allowMalformed: true);
+        final errorMsg = openAiErrorMessage(errorBody, response.statusCode);
+        debugPrint('❌ Chat 生图错误响应: $errorMsg');
+        throw _ImageApiHttpException(response.statusCode, errorMsg);
+      }
+
+      final responseText = utf8.decode(response.bodyBytes);
+      final data = _parseResponseBody(responseText);
+      final urls = extractGeneratedImageUrls(data);
+      if (urls.isEmpty) {
+        throw const FormatException('未能从 Chat 响应中提取到图片');
+      }
+      return urls;
+    }
+
+    final results = <String>[];
+    final seen = <String>{};
+    for (int i = 0; i < n; i++) {
+      final batch = await requestSingle();
+      for (final u in batch) {
+        if (seen.add(u)) {
+          results.add(u);
+        }
+      }
+      if (results.length >= n) break;
+      if (i < n - 1) {
+        await Future.delayed(const Duration(milliseconds: 500));
+      }
+    }
+    return results;
   }
 
   /// 生成单张图片 (兼容旧代码)
@@ -931,7 +1047,7 @@ class OpenAIService extends GetxService {
     return images.first;
   }
 
-  /// 使用流式API生成图片 (支持grok-imagine等流式返回的API)
+  /// 使用流式API生成图片 (支持 grok-imagine / flux / 兼容 SSE 多模态格式)
   /// 返回图片URL列表或base64数据URI列表
   Future<List<String>> generateImagesStream({
     required String prompt,
@@ -947,19 +1063,17 @@ class OpenAIService extends GetxService {
     final operationId =
         'openai_stream_${DateTime.now().microsecondsSinceEpoch}_${_backgroundRequestSeq++}';
     try {
-      final uri = Uri.parse('${cfg.baseUrl}/v1/chat/completions');
-      final modelName = model ??
-          (cfg.selectedModel.isNotEmpty
-              ? cfg.selectedModel
+      final uri = buildOpenAiEndpointUri(cfg.baseUrl, '/v1/chat/completions');
+      final modelName = (model != null && model.trim().isNotEmpty)
+          ? model.trim()
+          : (cfg.selectedModel.trim().isNotEmpty
+              ? cfg.selectedModel.trim()
               : 'grok-imagine-0.9');
 
       debugPrint('🎨 ========== 流式图片生成请求 ==========');
       debugPrint('📍 API 地址: $uri');
-      debugPrint('🤖 模型: $modelName');
-      debugPrint('📝 提示词: $prompt');
-      debugPrint('🔢 数量: $n');
+      debugPrint('🤖 模型: $modelName | 数量: $n');
 
-      // 构建请求体 - 使用流式API格式
       final requestBody = {
         'messages': [
           {
@@ -974,8 +1088,6 @@ class OpenAIService extends GetxService {
         },
         'temperature': 1,
       };
-
-      debugPrint('📤 请求体: ${jsonEncode(requestBody)}');
 
       final request = http.Request('POST', uri);
       request.headers.addAll({
@@ -995,60 +1107,88 @@ class OpenAIService extends GetxService {
 
           if (streamedResponse.statusCode != 200) {
             final errorBody = await streamedResponse.stream.bytesToString();
-            debugPrint('❌ 错误响应体: $errorBody');
-            throw Exception(
-                '流式图片生成失败: HTTP ${streamedResponse.statusCode}\n$errorBody');
+            final errorMsg =
+                openAiErrorMessage(errorBody, streamedResponse.statusCode);
+            debugPrint('❌ 错误响应体: $errorMsg');
+            throw _ImageApiHttpException(
+              streamedResponse.statusCode,
+              '流式图片生成失败: $errorMsg',
+            );
           }
 
-          // 解析流式响应
-          final List<String> imageUrls = [];
-          String accumulatedContent = '';
+          final imageUrls = <String>[];
+          final seen = <String>{};
+          final contentBuffer = StringBuffer();
+          final rawLines = <String>[];
 
-          await for (var chunk in streamedResponse.stream.transform(utf8.decoder)) {
-            debugPrint('📦 收到数据块: $chunk');
-
-            // 处理多行数据
-            final lines = chunk.split('\n');
-            for (var line in lines) {
-              line = line.trim();
-              if (line.isEmpty || !line.startsWith('data: ')) continue;
-
-              final dataStr = line.substring(6); // 移除 "data: " 前缀
-              if (dataStr == '[DONE]') continue;
-
-              try {
-                final data = jsonDecode(dataStr);
-                final choices = data['choices'] as List?;
-                if (choices == null || choices.isEmpty) continue;
-
-                final delta = choices[0]['delta'];
-                final content = delta['content'] as String?;
-                if (content != null) {
-                  accumulatedContent += content;
-                }
-
-                final finishReason = choices[0]['finish_reason'];
-                if (finishReason == 'stop') {
-                  debugPrint('✅ 流式响应完成，累积内容: $accumulatedContent');
-                }
-              } catch (e) {
-                debugPrint('⚠️ 解析数据块失败: $e, 数据: $dataStr');
+          void addImageUrls(Iterable<String> candidates) {
+            for (final candidate in candidates) {
+              if (candidate.isNotEmpty && seen.add(candidate)) {
+                imageUrls.add(candidate);
               }
             }
           }
 
-          // 从累积的内容中提取图片URL
-          imageUrls.addAll(_extractImageUrls(accumulatedContent));
+          // 按行流式解码，避免跨 chunk 拆分 JSON 或 UTF-8 字符
+          final lineStream = const Utf8Decoder(allowMalformed: true)
+              .bind(streamedResponse.stream)
+              .transform(const LineSplitter());
+
+          await for (final rawLine in lineStream) {
+            final line = rawLine.trim();
+            if (line.isEmpty) continue;
+            rawLines.add(line);
+
+            String dataStr = line;
+            if (line.startsWith('data:')) {
+              dataStr = line.substring(5).trim();
+            } else if (!line.startsWith('{')) {
+              continue;
+            }
+            if (dataStr == '[DONE]') continue;
+
+            final data = tryDecodeJsonObject(dataStr);
+            if (data == null) continue;
+
+            // 先尝试直接从帧中提取结构化图片（如 delta.images / content 数组 / data 数组）
+            addImageUrls(extractGeneratedImageUrls(data));
+
+            // 同时累积文本 delta，流结束后统一提取 Markdown/URL/DataURI
+            final choices = asJsonList(data['choices']);
+            if (choices != null && choices.isNotEmpty) {
+              final first = asJsonMap(choices[0]);
+              final delta = asJsonMap(first?['delta']);
+              final deltaContent = delta?['content'];
+              if (deltaContent is String) {
+                contentBuffer.write(deltaContent);
+              }
+              final msg = asJsonMap(first?['message']);
+              final msgContent = msg?['content'];
+              if (msgContent is String) {
+                contentBuffer.write(msgContent);
+              }
+            }
+          }
+
+          final accumulated = contentBuffer.toString();
+          if (accumulated.isNotEmpty) {
+            addImageUrls(extractImageUrlsFromText(accumulated));
+          }
+
+          // 若响应实际非 SSE 格式（如整段多行 JSON），兜底按整体文本解析一次
+          if (imageUrls.isEmpty && rawLines.isNotEmpty) {
+            final fullBody = rawLines.join('\n');
+            final fallbackJson = tryDecodeJsonObject(fullBody);
+            if (fallbackJson != null) {
+              addImageUrls(extractGeneratedImageUrls(fallbackJson));
+            }
+          }
 
           if (imageUrls.isEmpty) {
-            throw Exception('未能从响应中提取到图片URL');
+            throw const FormatException('未能从响应中提取到图片URL');
           }
 
-          debugPrint('🎉 成功提取 ${imageUrls.length} 张图片');
-          for (var url in imageUrls) {
-            debugPrint('  - $url');
-          }
-
+          debugPrint('🎉 流式接口成功提取 ${imageUrls.length} 张图片');
           return imageUrls;
         },
         title: 'StarBank AI',
@@ -1104,22 +1244,31 @@ class OpenAIService extends GetxService {
     debugPrint('⚠️ 标准 JSON 解析失败，尝试 SSE 格式解析...');
     final lines = trimmed.split('\n');
     Map<String, dynamic>? lastValidData;
-    String accumulatedContent = '';
+    final accumulatedContent = StringBuffer();
+    final accumulatedImages = <dynamic>[];
+    final accumulatedParts = <dynamic>[];
 
     for (var line in lines) {
       line = line.trim();
-      if (line.isEmpty || line == 'data: [DONE]') continue;
+      if (line.isEmpty || line == 'data: [DONE]' || line == 'data:[DONE]') {
+        continue;
+      }
 
       String dataStr = line;
-      if (line.startsWith('data: ')) {
-        dataStr = line.substring(6);
-      } else if (line.startsWith('data:')) {
-        dataStr = line.substring(5);
+      if (line.startsWith('data:')) {
+        dataStr = line.substring(5).trim();
       }
 
       try {
         final parsed = tryDecodeJsonObject(dataStr);
         if (parsed == null) continue;
+
+        // 若 SSE 直接携带了标准图片 data 数组
+        final dataList = asJsonList(parsed['data']);
+        if (dataList != null && dataList.isNotEmpty) {
+          return parsed;
+        }
+
         final choices = asJsonList(parsed['choices']);
         if (choices != null && choices.isNotEmpty) {
           final choice = asJsonMap(choices[0]);
@@ -1127,9 +1276,15 @@ class OpenAIService extends GetxService {
           // 检查是否为流式 delta 格式
           if (choice.containsKey('delta')) {
             final delta = asJsonMap(choice['delta']);
-            final content = asNonEmptyString(delta?['content']);
-            if (content != null) {
-              accumulatedContent += content;
+            final deltaContent = delta?['content'];
+            if (deltaContent is String && deltaContent.isNotEmpty) {
+              accumulatedContent.write(deltaContent);
+            } else if (deltaContent is List) {
+              accumulatedParts.addAll(deltaContent);
+            }
+            final deltaImages = asJsonList(delta?['images']);
+            if (deltaImages != null && deltaImages.isNotEmpty) {
+              accumulatedImages.addAll(deltaImages);
             }
             lastValidData = parsed;
           } else {
@@ -1142,9 +1297,19 @@ class OpenAIService extends GetxService {
       }
     }
 
-    // 如果从流式数据中累积了内容，构造标准响应
-    if (accumulatedContent.isNotEmpty && lastValidData != null) {
-      debugPrint('✅ SSE 流式数据解析成功，累积内容长度: ${accumulatedContent.length}');
+    final text = accumulatedContent.toString();
+    if (lastValidData != null &&
+        (text.isNotEmpty ||
+            accumulatedImages.isNotEmpty ||
+            accumulatedParts.isNotEmpty)) {
+      debugPrint(
+          '✅ SSE 流式数据解析成功，文本长度: ${text.length}, 图片项: ${accumulatedImages.length}');
+      final dynamic mergedContent = accumulatedParts.isNotEmpty
+          ? <dynamic>[
+              if (text.isNotEmpty) {'type': 'text', 'text': text},
+              ...accumulatedParts,
+            ]
+          : text;
       return {
         'id': lastValidData['id'],
         'object': 'chat.completion',
@@ -1153,7 +1318,8 @@ class OpenAIService extends GetxService {
             'index': 0,
             'message': {
               'role': 'assistant',
-              'content': accumulatedContent,
+              'content': mergedContent,
+              if (accumulatedImages.isNotEmpty) 'images': accumulatedImages,
             },
             'finish_reason': 'stop',
           }
@@ -1167,33 +1333,15 @@ class OpenAIService extends GetxService {
       '响应内容前100字符: ${trimmed.substring(0, trimmed.length > 100 ? 100 : trimmed.length)}',
     );
   }
+}
 
-  /// 从文本中提取图片URL
-  /// 支持markdown格式: ![alt](url)
-  /// 支持base64格式: data:image/...;base64,...
-  List<String> _extractImageUrls(String text) {
-    final List<String> urls = [];
+/// 生图 HTTP 状态异常（用于判断是否适合触发跨端点回退）
+class _ImageApiHttpException implements Exception {
+  final int statusCode;
+  final String message;
 
-    // 提取markdown格式的图片链接: ![...](url)
-    final markdownRegex = RegExp(r'!\[.*?\]\((.*?)\)');
-    final markdownMatches = markdownRegex.allMatches(text);
-    for (var match in markdownMatches) {
-      final url = match.group(1);
-      if (url != null && url.isNotEmpty) {
-        urls.add(url);
-      }
-    }
+  const _ImageApiHttpException(this.statusCode, this.message);
 
-    // 提取base64格式的图片数据
-    final base64Regex = RegExp(r'data:image/[^;]+;base64,[A-Za-z0-9+/=]+');
-    final base64Matches = base64Regex.allMatches(text);
-    for (var match in base64Matches) {
-      final dataUri = match.group(0);
-      if (dataUri != null && dataUri.isNotEmpty) {
-        urls.add(dataUri);
-      }
-    }
-
-    return urls;
-  }
+  @override
+  String toString() => message;
 }

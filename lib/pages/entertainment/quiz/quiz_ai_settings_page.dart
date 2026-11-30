@@ -345,18 +345,10 @@ class _QuizAISettingsPageState extends State<QuizAISettingsPage> {
                     );
 
                     // 获取推荐模型
-                    String recommendedModel = 'dall-e-3';
-                    if (selectedConfig.models.isNotEmpty) {
-                      // 优先推荐包含 dall-e 或 gpt-4 的模型
-                      final dallE = selectedConfig.models.firstWhere(
-                        (m) => m.toLowerCase().contains('dall-e'),
-                        orElse: () => selectedConfig.models.firstWhere(
-                          (m) => m.toLowerCase().contains('gpt-4'),
-                          orElse: () => selectedConfig.models.first,
-                        ),
-                      );
-                      recommendedModel = dallE;
-                    }
+                    String recommendedModel =
+                        OpenAIService.pickRecommendedImageModel(
+                                selectedConfig.models) ??
+                            'dall-e-3';
 
                     return DropdownButtonFormField<String>(
                       value: selectedConfig.models.contains(_config.imageGenModel)

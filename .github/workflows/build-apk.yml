@@ -62,7 +62,7 @@ jobs:
           } > android/key.properties
       
       - name: Build APK
-        run: flutter build apk --release
+        run: flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64 --obfuscate --split-debug-info=build/app/outputs/symbols
       
       # 获取版本号和时间戳用于 Release 标签
       - name: Get version info
@@ -103,17 +103,20 @@ jobs:
           # 打印内容以供检查
           cat release_body.md
       
-      # 重命名 APK 文件
+      # 重命名分包 APK 文件
       - name: Rename APK
         run: |
-          mv build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/star-bank-${{ steps.version.outputs.version }}.apk
+          mv build/app/outputs/flutter-apk/app-arm64-v8a-release.apk build/app/outputs/flutter-apk/star-bank-${{ steps.version.outputs.version }}-arm64-v8a.apk
+          mv build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk build/app/outputs/flutter-apk/star-bank-${{ steps.version.outputs.version }}-armeabi-v7a.apk
       
-      # 创建 Release 并上传 APK
+      # 创建 Release 并上传分包 APK
       - name: Create Release and Upload APK
         uses: softprops/action-gh-release@v1
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: Star Bank ${{ steps.version.outputs.version }}
           body_path: release_body.md
-          files: build/app/outputs/flutter-apk/star-bank-${{ steps.version.outputs.version }}.apk
+          files: |
+            build/app/outputs/flutter-apk/star-bank-${{ steps.version.outputs.version }}-arm64-v8a.apk
+            build/app/outputs/flutter-apk/star-bank-${{ steps.version.outputs.version }}-armeabi-v7a.apk
           prerelease: false

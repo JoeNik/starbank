@@ -61,6 +61,14 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+
+        // 方案 A：普通构建剔除 PC 模拟器用的 x86_64 架构以缩小体积；
+        // 使用 --split-per-abi 分包时不设置 abiFilters，避免与 Flutter splits 冲突。
+        if (!project.hasProperty("split-per-abi")) {
+            ndk {
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            }
+        }
     }
 
     signingConfigs {

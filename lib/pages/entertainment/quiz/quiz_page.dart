@@ -10,6 +10,7 @@ import '../../../services/tts_service.dart';
 import '../../../services/quiz_service.dart';
 import '../../../widgets/toast_utils.dart';
 import '../../../services/openai_service.dart';
+import '../../../models/openai_config.dart';
 import '../../../controllers/app_mode_controller.dart';
 import 'quiz_ai_settings_page.dart';
 import 'package:http/http.dart' as http;
@@ -268,21 +269,37 @@ class _QuizPageState extends State<QuizPage> with TickerProviderStateMixin {
       final userPrompt =
           quizConfig.imageGenPrompt.replaceAll('{knowledge}', knowledge);
 
-      // 生成图片提示词
-      final imagePrompt = await _openAIService.chat(
-        systemPrompt:
-            '你是一个专业的儿童插画提示词生成专家。请根据用户提供的内容生成适合 DALL-E 或 Stable Diffusion 的英文提示词。\n\n'
-            '严格要求:\n'
-            '1. 必须使用可爱、卡通、儿童插画风格\n'
-            '2. 色彩明亮温暖,画面简洁清晰\n'
-            '3. 严格禁止任何暴力、恐怖、成人或不适合儿童的内容\n'
-            '4. 使用圆润可爱的造型,避免尖锐或恐怖元素\n'
-            '5. 符合中国传统新年文化,展现节日喜庆氛围\n'
-            '6. 适合3-8岁儿童观看\n\n'
-            '只返回英文提示词本身,不要有其他说明。提示词中应包含: cute, cartoon, children illustration, colorful, warm, simple, Chinese New Year 等关键词。',
-        userMessage: userPrompt,
-        config: imageGenConfig,
-      );
+      // 生成图片提示词（优先使用聊天配置，失败时降级使用原始提示词）
+      OpenAIConfig? promptChatConfig;
+      if (quizConfig.chatConfigId != null) {
+        promptChatConfig = _openAIService.configs
+            .firstWhereOrNull((c) => c.id == quizConfig.chatConfigId);
+      }
+      promptChatConfig ??= _openAIService.currentConfig.value;
+      promptChatConfig ??= imageGenConfig;
+
+      String imagePrompt = userPrompt;
+      try {
+        imagePrompt = await _openAIService.chat(
+          systemPrompt:
+              '你是一个专业的儿童插画提示词生成专家。请根据用户提供的内容生成适合 DALL-E 或 Stable Diffusion 的英文提示词。\n\n'
+              '严格要求:\n'
+              '1. 必须使用可爱、卡通、儿童插画风格\n'
+              '2. 色彩明亮温暖,画面简洁清晰\n'
+              '3. 严格禁止任何暴力、恐怖、成人或不适合儿童的内容\n'
+              '4. 使用圆润可爱的造型,避免尖锐或恐怖元素\n'
+              '5. 符合中国传统新年文化,展现节日喜庆氛围\n'
+              '6. 适合3-8岁儿童观看\n\n'
+              '只返回英文提示词本身,不要有其他说明。提示词中应包含: cute, cartoon, children illustration, colorful, warm, simple, Chinese New Year 等关键词。',
+          userMessage: userPrompt,
+          config: promptChatConfig,
+          model: quizConfig.chatModel,
+        );
+      } catch (e) {
+        debugPrint('提示词优化失败，使用原始提示词: $e');
+        imagePrompt =
+            'Cute, cartoon, children illustration, colorful, warm, simple, Chinese New Year theme. $questionText';
+      }
 
       debugPrint('生成的图片提示词: $imagePrompt');
 

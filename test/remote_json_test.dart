@@ -85,6 +85,127 @@ void main() {
     });
   });
 
+  group('buildOpenAiEndpointUri', () {
+    test('normalizes baseUrl with or without /v1 and trailing slashes', () {
+      expect(
+        buildOpenAiEndpointUri('https://example.com', '/v1/images/generations')
+            .toString(),
+        'https://example.com/v1/images/generations',
+      );
+      expect(
+        buildOpenAiEndpointUri('https://example.com/', 'v1/models').toString(),
+        'https://example.com/v1/models',
+      );
+      expect(
+        buildOpenAiEndpointUri('https://example.com/v1', '/v1/images/generations')
+            .toString(),
+        'https://example.com/v1/images/generations',
+      );
+      expect(
+        buildOpenAiEndpointUri('https://example.com/v1/', 'chat/completions')
+            .toString(),
+        'https://example.com/v1/chat/completions',
+      );
+    });
+  });
+
+  group('extractGeneratedImageUrls', () {
+    test('extracts gpt-image-2.5/2.6 images/generations b64_json with mime', () {
+      final urls = extractGeneratedImageUrls({
+        'created': 1796029395,
+        'data': [
+          {'b64_json': 'iVBORw0KGgoAAAANSUhEUg=='},
+          {'b64_json': '/9j/4AAQSkZJRgABAQ=='},
+        ],
+      });
+      expect(urls, [
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==',
+        'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ==',
+      ]);
+    });
+
+    test('extracts markdown image url from chat/completions content', () {
+      final urls = extractGeneratedImageUrls({
+        'choices': [
+          {
+            'message': {
+              'role': 'assistant',
+              'content':
+                  '![image](https://example.com/v1/files/image?id=abc123)',
+            }
+          }
+        ]
+      });
+      expect(urls, ['https://example.com/v1/files/image?id=abc123']);
+    });
+
+    test('does not duplicate markdown data URI images', () {
+      const dataUri = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==';
+      final urls = extractImageUrlsFromText('![img]($dataUri)');
+      expect(urls, [dataUri]);
+    });
+
+    test('extracts message.images and multipart content image_url', () {
+      final urls = extractGeneratedImageUrls({
+        'choices': [
+          {
+            'message': {
+              'role': 'assistant',
+              'content': [
+                {'type': 'text', 'text': 'done'},
+                {
+                  'type': 'image_url',
+                  'image_url': {'url': 'https://example.com/part.webp'}
+                }
+              ],
+              'images': [
+                {
+                  'type': 'image_url',
+                  'image_url': {'url': 'data:image/png;base64,iVBORw0K=='}
+                }
+              ],
+            }
+          }
+        ]
+      });
+      expect(urls, [
+        'data:image/png;base64,iVBORw0K==',
+        'https://example.com/part.webp',
+      ]);
+    });
+
+    test('extracts Gemini candidates inlineData and Responses output', () {
+      final geminiUrls = extractGeneratedImageUrls({
+        'candidates': [
+          {
+            'content': {
+              'parts': [
+                {
+                  'inlineData': {
+                    'mimeType': 'image/webp',
+                    'data': 'UklGRg==',
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      });
+      expect(geminiUrls, ['data:image/webp;base64,UklGRg==']);
+
+      final responsesUrls = extractGeneratedImageUrls({
+        'output': [
+          {
+            'type': 'image_generation_call',
+            'output_format': 'png',
+            'result': 'iVBORw0KGgoAAAANSUhEUg=='
+          }
+        ]
+      });
+      expect(responsesUrls, ['data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==']);
+    });
+  });
+
   group('openAiErrorMessage', () {
     test('reads nested error message and falls back for empty body', () {
       expect(

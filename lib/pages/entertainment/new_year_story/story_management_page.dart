@@ -220,14 +220,7 @@ class _StoryManagementPageState extends State<StoryManagementPage> {
     String? imageModel = quizConfig?.imageGenModel;
     if (imageConfig != null &&
         (imageModel == null || !imageConfig.models.contains(imageModel))) {
-      // Default to dall-e-3 or first
-      try {
-        imageModel = imageConfig.models
-            .firstWhere((m) => m.toLowerCase().contains('dall-e-3'));
-      } catch (_) {
-        imageModel =
-            imageConfig.models.isNotEmpty ? imageConfig.models.first : null;
-      }
+      imageModel = OpenAIService.pickRecommendedImageModel(imageConfig.models);
     }
 
     bool enableImageGen = true;
@@ -378,13 +371,9 @@ class _StoryManagementPageState extends State<StoryManagementPage> {
                     if (models.isNotEmpty) {
                       if (isImage) {
                         // 图片模型推荐逻辑
-                        recommendedModel = models.firstWhere(
-                          (m) =>
-                              m.toLowerCase().contains('dall-e') ||
-                              m.toLowerCase().contains('image') ||
-                              m.toLowerCase().contains('flux'),
-                          orElse: () => models.first,
-                        );
+                        recommendedModel =
+                            OpenAIService.pickRecommendedImageModel(models) ??
+                                models.first;
                       } else {
                         // 文本模型推荐逻辑
                         recommendedModel = models.firstWhere(
