@@ -2199,7 +2199,9 @@ class _SessionDetailPage extends StatelessWidget {
               fit: StackFit.expand,
               children: [
                 InkWell(
-                  onTap: () => _showFullImage(session.imageUrl),
+                  onTap: session.imageUrl.trim().isNotEmpty
+                      ? () => _showFullImage(session.imageUrl)
+                      : null,
                   child: buildStoryImage(
                     session.imageUrl,
                     fit: BoxFit.cover,

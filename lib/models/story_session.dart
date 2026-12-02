@@ -92,7 +92,7 @@ class StorySession extends HiveObject {
         id: json['id'] as String,
         babyId: json['babyId'] as String,
         createdAt: DateTime.parse(json['createdAt'] as String),
-        imageUrl: json['imageUrl'] as String,
+        imageUrl: json['imageUrl']?.toString() ?? '',
         messages: (json['messages'] as List<dynamic>?)
                 ?.map((e) => Map<String, dynamic>.from(e as Map))
                 .toList() ??

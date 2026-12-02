@@ -1972,7 +1972,11 @@ class FamilySyncService extends GetxService with WidgetsBindingObserver {
       collect: () async {
         final result = <String, Map<String, dynamic>>{};
         for (final session in _storage.storySessionBox.values) {
-          result[session.id] = session.toJson();
+          final json = session.toJson();
+          // 娱乐功能中 AI 生成的图片（以及本机文件路径）不参与家庭同步
+          json['imageUrl'] = _sanitizeEntertainmentMediaRef(session.imageUrl);
+          json['messages'] = _sanitizeStoryMessages(session.messages);
+          result[session.id] = json;
         }
         return result;
       },
@@ -1988,6 +1992,13 @@ class FamilySyncService extends GetxService with WidgetsBindingObserver {
         if (key == null) {
           await box.add(incoming);
         } else {
+          final existing = box.get(key);
+          // 远端不携带 AI 生成图片时，保留本机已有图片以免自推自拉覆盖丢失
+          if (incoming.imageUrl.trim().isEmpty &&
+              existing != null &&
+              existing.imageUrl.trim().isNotEmpty) {
+            incoming.imageUrl = existing.imageUrl;
+          }
           await box.put(key, incoming);
         }
       },
@@ -2178,8 +2189,35 @@ class FamilySyncService extends GetxService with WidgetsBindingObserver {
       },
       apply: (data) async {
         if (data is! Map || !Get.isRegistered<QuizService>()) return;
-        await Get.find<QuizService>()
-            .importData(Map<String, dynamic>.from(data));
+        final quiz = Get.find<QuizService>();
+        // 同步前先暂存本机已有的 AI 题图缓存，避免导入远端无图题库时被覆盖清除
+        final localImages = <String, Map<String, String?>>{
+          for (final q in quiz.questions)
+            if ((q.imagePath ?? '').isNotEmpty ||
+                (q.imageStatus ?? '').isNotEmpty ||
+                (q.imageError ?? '').isNotEmpty)
+              q.id: {
+                'imagePath': q.imagePath,
+                'imageStatus': q.imageStatus,
+                'imageError': q.imageError,
+              },
+        };
+        await quiz.importData(Map<String, dynamic>.from(data));
+        var restored = false;
+        for (final q in quiz.questions) {
+          final cached = localImages[q.id];
+          if (cached != null && (q.imagePath == null || q.imagePath!.isEmpty)) {
+            q
+              ..imagePath = cached['imagePath']
+              ..imageStatus = cached['imageStatus']
+              ..imageError = cached['imageError'];
+            await q.save();
+            restored = true;
+          }
+        }
+        if (restored) {
+          quiz.questions.refresh();
+        }
       },
     ),
     _SnapshotSection(
@@ -2233,11 +2271,12 @@ class FamilySyncService extends GetxService with WidgetsBindingObserver {
       name: 'new_year_stories',
       collect: () async {
         try {
-          // 直接导出故事记录，插图保持本地路径，不做 base64 内联
-          return StoryManagementService.instance
-              .getAllStories()
-              .map((s) => s.toJson())
-              .toList();
+          // 导出故事记录，剥离 AI 生成的插图与内联媒体（仅保留轻量文本与公开链接/内置资源）
+          return StoryManagementService.instance.getAllStories().map((s) {
+            final json = s.toJson();
+            json['pages'] = _sanitizeStoryPagesJson(s.pagesJson);
+            return json;
+          }).toList();
         } catch (_) {
           return <dynamic>[];
         }
@@ -2245,8 +2284,59 @@ class FamilySyncService extends GetxService with WidgetsBindingObserver {
       apply: (data) async {
         if (data is! List) return;
         final box = await Hive.openBox<NewYearStory>('new_year_stories');
+        // 暂存本机故事各页的本地/AI 插图，防止同步覆盖抹掉本机已有插图
+        final localPageImages = <String, List<Map<String, String>>>{};
+        for (final existing in box.values) {
+          try {
+            final decoded = jsonDecode(existing.pagesJson);
+            if (decoded is List) {
+              localPageImages[existing.id] = decoded
+                  .whereType<Map>()
+                  .map((p) => {
+                        'text': p['text']?.toString() ?? '',
+                        'image': p['image']?.toString() ?? '',
+                      })
+                  .toList();
+            }
+          } catch (_) {}
+        }
+
+        final normalized = data
+            .whereType<Map>()
+            .map((item) => Map<String, dynamic>.from(item))
+            .toList();
         await box.clear();
-        await StoryManagementService.instance.restoreStories(data);
+        await StoryManagementService.instance.restoreStories(normalized);
+
+        for (final story in box.values) {
+          final cachedPages = localPageImages[story.id];
+          if (cachedPages == null || cachedPages.isEmpty) continue;
+          try {
+            final decoded = jsonDecode(story.pagesJson);
+            if (decoded is! List) continue;
+            final pages = decoded
+                .whereType<Map>()
+                .map((p) => Map<String, dynamic>.from(p))
+                .toList();
+            var changed = false;
+            for (var i = 0; i < pages.length && i < cachedPages.length; i++) {
+              final remoteImg = pages[i]['image']?.toString().trim() ?? '';
+              final localImg = cachedPages[i]['image'] ?? '';
+              final remoteText = pages[i]['text']?.toString() ?? '';
+              final localText = cachedPages[i]['text'] ?? '';
+              if (remoteImg.isEmpty &&
+                  localImg.isNotEmpty &&
+                  remoteText == localText) {
+                pages[i]['image'] = localImg;
+                changed = true;
+              }
+            }
+            if (changed) {
+              story.pagesJson = jsonEncode(pages);
+              await story.save();
+            }
+          } catch (_) {}
+        }
       },
     ),
     _SnapshotSection(
@@ -2279,6 +2369,89 @@ class FamilySyncService extends GetxService with WidgetsBindingObserver {
       if (decoded is Map) return Map<String, dynamic>.from(decoded);
     }
     throw FormatException('期望 Map，实际为 ${value.runtimeType}');
+  }
+
+  /// 过滤娱乐功能中 AI 生成或本机私有的媒体引用（图片/语音）：
+  /// 仅保留轻量可跨设备访问的内置资源(`assets/`)与公开网络 URL(`http/https`)；
+  /// data URI(`data:image`/`data:audio`)、Base64 及本机路径一律剥离。
+  String _sanitizeEntertainmentMediaRef(String? raw) {
+    final value = (raw ?? '').trim();
+    if (value.isEmpty) return '';
+    if (value.startsWith('assets/')) return value;
+    if (value.startsWith('http://') || value.startsWith('https://')) {
+      return value;
+    }
+    return '';
+  }
+
+  /// 清理故事对话消息中可能混入的内联图片/语音缓存字段。
+  List<Map<String, dynamic>> _sanitizeStoryMessages(
+      List<Map<String, dynamic>> messages) {
+    return messages.map((msg) {
+      final copy = Map<String, dynamic>.from(msg);
+      for (final key in const [
+        'image',
+        'imageUrl',
+        'imagePath',
+        'audio',
+        'audioUrl',
+        'audioPath',
+        'voice',
+        'voicePath',
+      ]) {
+        if (copy.containsKey(key)) {
+          final safe = _sanitizeEntertainmentMediaRef(copy[key]?.toString());
+          if (safe.isEmpty) {
+            copy.remove(key);
+          } else {
+            copy[key] = safe;
+          }
+        }
+      }
+      return copy;
+    }).toList();
+  }
+
+  /// 清理新年/绘本故事各页中由 AI 生成的插图与内联语音数据。
+  String _sanitizeStoryPagesJson(String pagesJson) {
+    try {
+      final decoded = jsonDecode(pagesJson);
+      if (decoded is! List) return pagesJson;
+      final sanitized = decoded.map((item) {
+        if (item is! Map) return item;
+        final page = Map<String, dynamic>.from(item);
+        if (page.containsKey('image')) {
+          final safeImg =
+              _sanitizeEntertainmentMediaRef(page['image']?.toString());
+          if (safeImg.isEmpty) {
+            page.remove('image');
+          } else {
+            page['image'] = safeImg;
+          }
+        }
+        for (final key in const [
+          'audio',
+          'audioUrl',
+          'audioPath',
+          'voice',
+          'voicePath',
+        ]) {
+          if (page.containsKey(key)) {
+            final safeAudio =
+                _sanitizeEntertainmentMediaRef(page[key]?.toString());
+            if (safeAudio.isEmpty) {
+              page.remove(key);
+            } else {
+              page[key] = safeAudio;
+            }
+          }
+        }
+        return page;
+      }).toList();
+      return jsonEncode(sanitized);
+    } catch (_) {
+      return pagesJson;
+    }
   }
 
   dynamic _keyOf(Box box, bool Function(dynamic) test) {

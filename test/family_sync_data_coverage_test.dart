@@ -8,10 +8,16 @@ import 'package:get/get.dart';
 import 'package:hive/hive.dart';
 import 'package:star_bank/models/baby.dart';
 import 'package:star_bank/models/music/playlist.dart';
+import 'package:star_bank/models/new_year_story.dart';
 import 'package:star_bank/models/poop_record.dart';
 import 'package:star_bank/models/quiz_config.dart';
+import 'package:star_bank/models/quiz_question.dart';
+import 'package:star_bank/models/story_session.dart';
 import 'package:star_bank/services/family_sync_service.dart';
+import 'package:star_bank/services/openai_service.dart';
+import 'package:star_bank/services/quiz_service.dart';
 import 'package:star_bank/services/storage_service.dart';
+import 'package:star_bank/services/story_management_service.dart';
 
 void main() {
   final binding = _NetworkTestBinding();
@@ -317,6 +323,185 @@ void main() {
       expect(state.get('syncEpoch'), 2);
       expect(
           File(state.get('lastSafetySnapshot') as String).existsSync(), isTrue);
+    } finally {
+      if (service != null) {
+        await service.logoutAndDisable();
+        service.onClose();
+      }
+      await server.close();
+      Get.reset();
+      await Hive.close();
+      if (await temp.exists()) await temp.delete(recursive: true);
+    }
+  });
+
+  test(
+      'entertainment AI images and audio are stripped from family sync while preserved locally',
+      () async {
+    final temp =
+        await Directory.systemTemp.createTemp('starbank_story_media_sync_');
+    final server = await _FakeFamilySyncServer.start();
+    FamilySyncService? service;
+    try {
+      Hive.init(temp.path);
+      _mockDocumentsDirectory(binding, temp.path);
+      final storage = await StorageService().init();
+      Get.put(storage, permanent: true);
+
+      // 构造超长（>35万字符）的 AI 生图 Base64，复现原超限故障场景
+      final oversizedAiImage = 'data:image/png;base64,${'A' * 360000}';
+      const oversizedAiAudio = 'data:audio/mp3;base64,SUQzBAAAAAA=';
+
+      final quizBox = await Hive.openBox<QuizQuestion>('quiz_questions');
+      final targetQuestion = QuizQuestion(
+        id: 'quiz-ai-1',
+        question: '为什么过年要贴春联？',
+        emoji: '🧧',
+        options: ['喜庆避邪', '装饰大门'],
+        correctIndex: 0,
+        explanation: '春联寓意吉祥。',
+        category: 'custom',
+        imagePath: oversizedAiImage,
+        imageStatus: 'success',
+      );
+      await quizBox.put(targetQuestion.id, targetQuestion);
+
+      final openAiService = await OpenAIService().init();
+      Get.put(openAiService, permanent: true);
+      final quizService = await QuizService().init();
+      Get.put(quizService, permanent: true);
+      await StoryManagementService.instance.init();
+
+      await storage.storySessionBox.put(
+        '1796032532729',
+        StorySession(
+          id: '1796032532729',
+          babyId: storage.babyBox.values.first.id,
+          createdAt: DateTime(2026, 12, 2, 16, 30),
+          imageUrl: oversizedAiImage,
+          messages: [
+            {
+              'role': 'ai',
+              'content': '小朋友，图里有一只小兔子！',
+              'audio': oversizedAiAudio,
+              'timestamp': '2026-12-02T16:30:05.000',
+            },
+          ],
+          score: 95,
+          isCompleted: true,
+          storySummary: '小兔子找萝卜的故事',
+        ),
+      );
+      await storage.storySessionBox.put(
+        'asset-session',
+        StorySession(
+          id: 'asset-session',
+          babyId: storage.babyBox.values.first.id,
+          createdAt: DateTime(2026, 12, 2, 16, 40),
+          imageUrl: 'assets/images/story/story_magic_treehouse.png',
+        ),
+      );
+
+      // 绘本故事：第 1 页含超大 AI 插图，第 2 页为公开网络图
+      final aiStory = NewYearStory(
+        id: 'ai-story-1',
+        title: 'AI绘本',
+        emoji: '🎨',
+        duration: '2分钟',
+        pagesJson: jsonEncode([
+          {
+            'text': '第一页文字',
+            'image': oversizedAiImage,
+            'audio': oversizedAiAudio,
+          },
+          {
+            'text': '第二页文字',
+            'image': 'https://example.com/public.png',
+          },
+        ]),
+      );
+      await StoryManagementService.instance.addStory(aiStory);
+
+      final state = await Hive.openBox('family_sync_state');
+      await state.putAll({
+        'enabled': true,
+        'endpoint': server.baseUrl,
+        'token': 'test-token',
+        'lastSeq': 0,
+        'manifest': '{}',
+        'shadow': '{}',
+        'ops': '[]',
+        'syncEpoch': 0,
+      });
+
+      service = FamilySyncService();
+      await service.init();
+      await service.syncNow(manual: true);
+
+      // 1. 不再因为超限而报错中止同步
+      expect(service.lastError.value, isEmpty);
+
+      // 2. 看图讲故事：AI 图片与内联音频已剥离，内置资源路径保留，且本机原 AI 图仍在
+      final pushedAiSession = server.pushedRecords.lastWhere(
+        (r) =>
+            r['section'] == 'story_sessions' &&
+            r['recordId'] == '1796032532729',
+      );
+      final pushedSessionPayload =
+          Map<String, dynamic>.from(pushedAiSession['payload'] as Map);
+      expect(pushedSessionPayload['imageUrl'], '');
+      expect(pushedSessionPayload['storySummary'], '小兔子找萝卜的故事');
+      final pushedMessages =
+          List<Map<String, dynamic>>.from(pushedSessionPayload['messages']);
+      expect(pushedMessages.first.containsKey('audio'), isFalse);
+
+      final pushedAssetSession = server.pushedRecords.lastWhere(
+        (r) =>
+            r['section'] == 'story_sessions' &&
+            r['recordId'] == 'asset-session',
+      );
+      expect(
+        (pushedAssetSession['payload'] as Map)['imageUrl'],
+        'assets/images/story/story_magic_treehouse.png',
+      );
+      expect(
+        storage.storySessionBox.get('1796032532729')?.imageUrl,
+        oversizedAiImage,
+      );
+
+      // 3. 新年/绘本故事：页内 AI 插图与内联语音已剥离，公开网络图与文字保留，且本机 AI 插图未被抹掉
+      final pushedStories =
+          _snapshotPayload(server.pushedRecords, 'new_year_stories') as List;
+      final pushedAiStory = pushedStories
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .firstWhere((s) => s['id'] == 'ai-story-1');
+      final pushedPages = (jsonDecode(pushedAiStory['pages'] as String) as List)
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .toList();
+      expect(pushedPages[0].containsKey('image'), isFalse);
+      expect(pushedPages[0].containsKey('audio'), isFalse);
+      expect(pushedPages[0]['text'], '第一页文字');
+      expect(pushedPages[1]['image'], 'https://example.com/public.png');
+
+      final localStoryPages = jsonDecode(
+          StoryManagementService.instance.getStoryById('ai-story-1')!.pagesJson)
+          as List;
+      expect((localStoryPages[0] as Map)['image'], oversizedAiImage);
+
+      // 4. 趣学问答：上云数据无题图，但本机原有 AI 题图在同步拉取后依然保留
+      final pushedQuiz = _snapshotData(server.pushedRecords, 'quiz');
+      final pushedQuizQuestions = (pushedQuiz['questions'] as List)
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .toList();
+      final pushedTargetQ =
+          pushedQuizQuestions.firstWhere((q) => q['id'] == targetQuestion.id);
+      expect(pushedTargetQ['imagePath'], isNull);
+      expect(
+        quizService.questions
+            .firstWhere((q) => q.id == targetQuestion.id)
+            .imagePath,
+        oversizedAiImage,
+      );
     } finally {
       if (service != null) {
         await service.logoutAndDisable();
